@@ -154,3 +154,21 @@ target_compile_options(kv_decode_bench PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
   $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
 )
+
+# 9) Milestone 2.3: Tier 2 baselines, Bc, pruning & SM-cap sweeps (g = 1)
+add_executable(kv_decode_tier2_bench src/kv_decode_tier2_bench.cu)
+
+target_include_directories(kv_decode_tier2_bench PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(kv_decode_tier2_bench PRIVATE
+  CUDA::cudart
+  flashinfer_headers
+  nvbench::nvbench
+)
+
+target_compile_options(kv_decode_tier2_bench PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
+)

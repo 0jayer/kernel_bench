@@ -624,4 +624,257 @@ __global__ void SortLptWarpDecodeKernel(
   }
 }
 
+// ============================================================================
+// Milestone 2.3 Tier 2 Supporting Baselines
+// ============================================================================
+
+// 6. CTA-per-Row (CSR-Vector equivalent: 1 CTA per (row, kv_head), no split)
+template <uint32_t GROUP_SIZE, uint32_t HEAD_DIM,
+          flashinfer::PosEncodingMode POS_MODE, uint32_t NUM_STAGES_SMEM,
+          uint32_t TILE_SIZE_PER_BDX, uint32_t VEC_SIZE, uint32_t BDX,
+          uint32_t BDY, uint32_t BDZ, typename AttentionVariant, typename Params>
+__global__ void CtaPerRowDecodeKernel(
+    const __grid_constant__ Params params) {
+  const uint32_t r = blockIdx.x;
+  const uint32_t kv_head_idx = blockIdx.y;
+  if (r >= params.paged_kv.batch_size) return;
+
+  const uint32_t kv_len = params.paged_kv.get_length(r);
+  if (kv_len == 0) return;
+
+  extern __shared__ uint8_t smem[];
+  flashinfer::UnifiedSimtSliceDevice<
+      POS_MODE, NUM_STAGES_SMEM, TILE_SIZE_PER_BDX, VEC_SIZE, BDX, BDY, BDZ,
+      AttentionVariant, Params>(
+      params, smem, r, kv_head_idx, 0U, kv_len, params.o, nullptr, r,
+      threadIdx.x, threadIdx.y, threadIdx.z);
+}
+
+// 7. Warp-per-Row (CSR-Scalar equivalent: unsorted C = 4 warps/CTA, kTile = 4)
+template <uint32_t GROUP_SIZE, uint32_t HEAD_DIM>
+__global__ void WarpPerRowDecodeKernel(
+    const __grid_constant__ flashinfer::BatchDecodeParams<half, half, half, int32_t> params) {
+  constexpr uint32_t kWarpThreads = 32;
+  constexpr uint32_t kVecSize = HEAD_DIM / kWarpThreads;
+  const uint32_t lane = threadIdx.x;
+  const uint32_t warp_in_cta = threadIdx.y;
+  const uint32_t r = blockIdx.x * 4U + warp_in_cta;
+  const uint32_t kv_head_idx = blockIdx.y;
+  const uint32_t R = params.paged_kv.batch_size;
+  if (r >= R) return;
+
+  const uint32_t page_size = static_cast<uint32_t>(params.paged_kv.page_size);
+  const float sm_scale_log2 = params.sm_scale * flashinfer::math::log2e;
+  const uint32_t kv_len = params.paged_kv.get_length(r);
+  const int32_t p_begin = params.paged_kv.indptr[r];
+
+  for (uint32_t g_off = 0; g_off < GROUP_SIZE; ++g_off) {
+    const uint32_t qo_head_idx = kv_head_idx * GROUP_SIZE + g_off;
+    flashinfer::vec_t<float, kVecSize> q_vec;
+    q_vec.cast_load(params.q + static_cast<size_t>(r) * params.q_stride_n +
+                    static_cast<size_t>(qo_head_idx) * params.q_stride_h +
+                    lane * kVecSize);
+
+    flashinfer::state_t<kVecSize> st;
+    constexpr uint32_t kTile = 4;
+    uint32_t t = 0;
+    for (; t + kTile <= kv_len; t += kTile) {
+      flashinfer::vec_t<float, kVecSize> k_vecs[kTile];
+      flashinfer::vec_t<float, kVecSize> v_vecs[kTile];
+#pragma unroll
+      for (uint32_t u = 0; u < kTile; ++u) {
+        const uint32_t tok = t + u;
+        const uint32_t p_rel = tok / page_size;
+        const uint32_t tok_in_page = tok % page_size;
+        const int32_t phys_page = params.paged_kv.indices[p_begin + p_rel];
+        const size_t kv_off =
+            static_cast<size_t>(phys_page) * params.paged_kv.stride_page +
+            static_cast<size_t>(kv_head_idx) * params.paged_kv.stride_h +
+            static_cast<size_t>(tok_in_page) * params.paged_kv.stride_n +
+            lane * kVecSize;
+        k_vecs[u].cast_load(params.paged_kv.k_data + kv_off);
+        v_vecs[u].cast_load(params.paged_kv.v_data + kv_off);
+      }
+#pragma unroll
+      for (uint32_t u = 0; u < kTile; ++u) {
+        float logit = 0.0f;
+#pragma unroll
+        for (uint32_t i = 0; i < kVecSize; ++i) {
+          logit += q_vec[i] * k_vecs[u][i];
+        }
+#pragma unroll
+        for (uint32_t off = 16; off > 0; off >>= 1) {
+          logit += flashinfer::math::shfl_xor_sync(logit, off);
+        }
+        logit *= sm_scale_log2;
+
+        const float m_prev = st.m;
+        st.m = max(st.m, logit);
+        const float o_scale = flashinfer::math::ptx_exp2(m_prev - st.m);
+        const float p = flashinfer::math::ptx_exp2(logit - st.m);
+        st.d = st.d * o_scale + p;
+#pragma unroll
+        for (uint32_t i = 0; i < kVecSize; ++i) {
+          st.o[i] = st.o[i] * o_scale + p * v_vecs[u][i];
+        }
+      }
+    }
+    for (; t < kv_len; ++t) {
+      const uint32_t p_rel = t / page_size;
+      const uint32_t tok_in_page = t % page_size;
+      const int32_t phys_page = params.paged_kv.indices[p_begin + p_rel];
+      const size_t kv_off =
+          static_cast<size_t>(phys_page) * params.paged_kv.stride_page +
+          static_cast<size_t>(kv_head_idx) * params.paged_kv.stride_h +
+          static_cast<size_t>(tok_in_page) * params.paged_kv.stride_n +
+          lane * kVecSize;
+
+      flashinfer::vec_t<float, kVecSize> k_vec, v_vec;
+      k_vec.cast_load(params.paged_kv.k_data + kv_off);
+      v_vec.cast_load(params.paged_kv.v_data + kv_off);
+
+      float logit = 0.0f;
+#pragma unroll
+      for (uint32_t i = 0; i < kVecSize; ++i) {
+        logit += q_vec[i] * k_vec[i];
+      }
+#pragma unroll
+      for (uint32_t off = 16; off > 0; off >>= 1) {
+        logit += flashinfer::math::shfl_xor_sync(logit, off);
+      }
+      logit *= sm_scale_log2;
+
+      const float m_prev = st.m;
+      st.m = max(st.m, logit);
+      const float o_scale = flashinfer::math::ptx_exp2(m_prev - st.m);
+      const float p = flashinfer::math::ptx_exp2(logit - st.m);
+      st.d = st.d * o_scale + p;
+#pragma unroll
+      for (uint32_t i = 0; i < kVecSize; ++i) {
+        st.o[i] = st.o[i] * o_scale + p * v_vec[i];
+      }
+    }
+
+    st.normalize();
+    st.o.cast_store(params.o +
+                    (static_cast<size_t>(r) * params.num_qo_heads +
+                     qo_head_idx) *
+                        HEAD_DIM +
+                    lane * kVecSize);
+  }
+}
+
+// 8. Paged-table ELL (dense [R, max_pages] page table + context_lens early exit)
+template <uint32_t GROUP_SIZE, uint32_t HEAD_DIM,
+          flashinfer::PosEncodingMode POS_MODE, uint32_t NUM_STAGES_SMEM,
+          uint32_t TILE_SIZE_PER_BDX, uint32_t VEC_SIZE, uint32_t BDX,
+          uint32_t BDY, uint32_t BDZ, typename AttentionVariant, typename Params>
+__global__ void PagedEllDecodeKernel(
+    const __grid_constant__ Params params,
+    const int32_t* __restrict__ context_lens) {
+  const uint32_t r = blockIdx.x;
+  const uint32_t kv_head_idx = blockIdx.y;
+  if (r >= params.paged_kv.batch_size) return;
+
+  const uint32_t kv_len = static_cast<uint32_t>(context_lens[r]);
+  if (kv_len == 0) return;
+
+  extern __shared__ uint8_t smem[];
+  flashinfer::UnifiedSimtSliceDevice<
+      POS_MODE, NUM_STAGES_SMEM, TILE_SIZE_PER_BDX, VEC_SIZE, BDX, BDY, BDZ,
+      AttentionVariant, Params>(
+      params, smem, r, kv_head_idx, 0U, kv_len, params.o, nullptr, r,
+      threadIdx.x, threadIdx.y, threadIdx.z);
+}
+
+// 9. Fixed-Grid Split-K (SGLang / SparseEngine 3D grid (R, H_kv, MAX_KV_SPLITS))
+template <uint32_t MAX_KV_SPLITS, uint32_t GROUP_SIZE, uint32_t HEAD_DIM,
+          flashinfer::PosEncodingMode POS_MODE, uint32_t NUM_STAGES_SMEM,
+          uint32_t TILE_SIZE_PER_BDX, uint32_t VEC_SIZE, uint32_t BDX,
+          uint32_t BDY, uint32_t BDZ, typename AttentionVariant, typename Params>
+__global__ void FixedGridSplitKDecodeKernel(
+    const __grid_constant__ Params params,
+    typename Params::DTypeO* __restrict__ tmp_v,
+    float* __restrict__ tmp_s) {
+  const uint32_t r = blockIdx.x;
+  const uint32_t kv_head_idx = blockIdx.y;
+  const uint32_t split_idx = blockIdx.z;
+  const auto paged_kv = params.paged_kv;
+  if (r >= paged_kv.batch_size) return;
+
+  const uint32_t kv_len = paged_kv.get_length(r);
+  const uint32_t num_pages =
+      static_cast<uint32_t>(paged_kv.indptr[r + 1] - paged_kv.indptr[r]);
+  if (num_pages == 0 || kv_len == 0) return;
+
+  uint32_t active_splits = min(MAX_KV_SPLITS, max(1U, (kv_len + 255U) / 256U));
+  const uint32_t pages_per_split = (num_pages + active_splits - 1U) / active_splits;
+  active_splits = (num_pages + pages_per_split - 1U) / pages_per_split;
+  if (split_idx >= active_splits) return;
+
+  const uint32_t page_size = static_cast<uint32_t>(paged_kv.page_size);
+  const uint32_t p0 = split_idx * pages_per_split;
+  const uint32_t p1 = min(num_pages, (split_idx + 1U) * pages_per_split);
+  const uint32_t tok_start = p0 * page_size;
+  const uint32_t tok_end = min(kv_len, p1 * page_size);
+  if (tok_end <= tok_start) return;
+
+  extern __shared__ uint8_t smem[];
+  if (active_splits == 1U) {
+    flashinfer::UnifiedSimtSliceDevice<
+        POS_MODE, NUM_STAGES_SMEM, TILE_SIZE_PER_BDX, VEC_SIZE, BDX, BDY, BDZ,
+        AttentionVariant, Params>(
+        params, smem, r, kv_head_idx, tok_start, tok_end, params.o, nullptr, r,
+        threadIdx.x, threadIdx.y, threadIdx.z);
+  } else {
+    const uint32_t slot = r * MAX_KV_SPLITS + split_idx;
+    flashinfer::UnifiedSimtSliceDevice<
+        POS_MODE, NUM_STAGES_SMEM, TILE_SIZE_PER_BDX, VEC_SIZE, BDX, BDY, BDZ,
+        AttentionVariant, Params>(
+        params, smem, r, kv_head_idx, tok_start, tok_end, tmp_v, tmp_s, slot,
+        threadIdx.x, threadIdx.y, threadIdx.z);
+  }
+}
+
+template <uint32_t MAX_KV_SPLITS, uint32_t VEC_SIZE, uint32_t BDX,
+          typename DTypeIn, typename DTypeO>
+__global__ void FixedGridMergeKernel(
+    const DTypeIn* __restrict__ tmp_v, const float* __restrict__ tmp_s,
+    const int32_t* __restrict__ kv_indptr,
+    const int32_t* __restrict__ kv_last_page_len, uint32_t page_size,
+    DTypeO* __restrict__ out_o, uint32_t num_rows, uint32_t num_qo_heads) {
+  const uint32_t head_dim = BDX * VEC_SIZE;
+  const uint32_t tx = threadIdx.x;
+  const uint32_t idx = blockIdx.x;
+  if (idx >= num_rows * num_qo_heads) return;
+
+  const uint32_t r = idx / num_qo_heads;
+  const uint32_t h = idx % num_qo_heads;
+  const uint32_t num_pages =
+      static_cast<uint32_t>(kv_indptr[r + 1] - kv_indptr[r]);
+  if (num_pages == 0) return;
+
+  const uint32_t kv_len =
+      (num_pages - 1U) * page_size + static_cast<uint32_t>(kv_last_page_len[r]);
+  uint32_t active_splits = min(MAX_KV_SPLITS, max(1U, (kv_len + 255U) / 256U));
+  const uint32_t pages_per_split = (num_pages + active_splits - 1U) / active_splits;
+  active_splits = (num_pages + pages_per_split - 1U) / pages_per_split;
+  if (active_splits <= 1U) return;
+
+  flashinfer::state_t<VEC_SIZE> st;
+  for (uint32_t s = 0; s < active_splits; ++s) {
+    const uint32_t slot = r * MAX_KV_SPLITS + s;
+    flashinfer::vec_t<float, VEC_SIZE> v;
+    v.cast_load(tmp_v +
+                (static_cast<size_t>(slot) * num_qo_heads + h) * head_dim +
+                tx * VEC_SIZE);
+    const float lse = tmp_s[static_cast<size_t>(slot) * num_qo_heads + h];
+    st.merge(v, lse, 1.0f);
+  }
+  st.normalize();
+  st.o.cast_store(out_o +
+                  (static_cast<size_t>(r) * num_qo_heads + h) * head_dim +
+                  tx * VEC_SIZE);
+}
+
 }  // namespace kv_sched
