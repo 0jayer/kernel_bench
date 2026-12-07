@@ -119,3 +119,20 @@ target_compile_options(kv_verify PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
   $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
 )
+
+# 7) Milestone 2.1c: Custom Tier 1 schedulers parity verification
+add_executable(sched_verify src/sched_verify.cu)
+
+target_include_directories(sched_verify PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(sched_verify PRIVATE
+  CUDA::cudart
+  flashinfer_headers
+)
+
+target_compile_options(sched_verify PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
+)
