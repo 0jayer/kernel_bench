@@ -46,7 +46,7 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(nvbench)
 
-# 3) Smoke test target
+# 3) Smoke test target (Phase 1)
 add_executable(cusparse_bench src/cusparse_bench.cu)
 
 target_include_directories(cusparse_bench PRIVATE
@@ -67,7 +67,7 @@ target_compile_options(cusparse_bench PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>
 )
 
-# 4) Task 3: Conjugate Gradient solver benchmark (cuBLAS + cuSPARSE/custom SpMV)
+# 4) Task 3: Conjugate Gradient solver benchmark (Phase 1)
 add_executable(cg_bench src/cg_bench.cu)
 
 target_include_directories(cg_bench PRIVATE
@@ -84,4 +84,38 @@ target_link_libraries(cg_bench PRIVATE
 target_compile_options(cg_bench PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
   $<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-Wall,-Wextra>
+)
+
+# 5) Phase 2/3: FlashInfer header-only substrate
+set(FLASHINFER_DATA_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/.venv/lib/python3.12/site-packages/flashinfer/data"
+  CACHE PATH "Path to flashinfer/data inside .venv"
+)
+
+if(NOT EXISTS "${FLASHINFER_DATA_DIR}/include/flashinfer/attention/decode.cuh")
+  message(FATAL_ERROR "Could not find FlashInfer headers under ${FLASHINFER_DATA_DIR}")
+endif()
+
+add_library(flashinfer_headers INTERFACE)
+target_include_directories(flashinfer_headers SYSTEM INTERFACE
+  "${FLASHINFER_DATA_DIR}/include"
+  "${FLASHINFER_DATA_DIR}/cutlass/include"
+  "${FLASHINFER_DATA_DIR}/spdlog/include"
+)
+
+# 6) Milestone 2.1: C++ FlashInfer DecodePlan + kernel parity gate
+add_executable(kv_verify src/kv_verify.cu)
+
+target_include_directories(kv_verify PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(kv_verify PRIVATE
+  CUDA::cudart
+  flashinfer_headers
+)
+
+target_compile_options(kv_verify PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
 )
