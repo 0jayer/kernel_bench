@@ -160,6 +160,94 @@ inline void BuildHostMergePathPlan(const std::vector<int32_t>& kv_indptr,
   total_tmp_slots_out = cur_slot;
 }
 
+// 2b. Thresholded / Page-Snapped Host 2D Merge-Path Planner (H1a/H3b)
+inline void BuildHostMergePathSnappedPlan(
+    const std::vector<int32_t>& kv_indptr, const std::vector<int32_t>& seq_lens,
+    uint32_t page_size, uint32_t num_ctas_per_head, uint32_t min_split_pages,
+    uint32_t min_piece_pages, std::vector<SimtTask>& tasks_out,
+    std::vector<int32_t>& slot_indptr_out, int32_t& total_tmp_slots_out) {
+  const uint32_t R = static_cast<uint32_t>(seq_lens.size());
+  std::vector<uint64_t> work_indptr(R + 1, 0);
+  for (uint32_t r = 0; r < R; ++r) {
+    const uint64_t pages_r = static_cast<uint64_t>(kv_indptr[r + 1] - kv_indptr[r]);
+    work_indptr[r + 1] = work_indptr[r] + pages_r + 1ULL;
+  }
+  const uint64_t total_work = work_indptr[R];
+
+  auto find_row = [&](uint64_t w) -> uint32_t {
+    auto it = std::upper_bound(work_indptr.begin(), work_indptr.end(), w);
+    uint32_t r = static_cast<uint32_t>((it - work_indptr.begin()) - 1);
+    return std::min(r, R - 1);
+  };
+
+  std::vector<uint64_t> cuts(num_ctas_per_head + 1, 0);
+  for (uint32_t c = 0; c <= num_ctas_per_head; ++c) {
+    cuts[c] = (static_cast<uint64_t>(c) * total_work) / num_ctas_per_head;
+  }
+  for (uint32_t c = 1; c < num_ctas_per_head; ++c) {
+    uint64_t d = std::max(cuts[c], cuts[c - 1]);
+    if (d < total_work) {
+      const uint32_t r = find_row(d);
+      const uint64_t w_beg = work_indptr[r];
+      const uint64_t pages_r = static_cast<uint64_t>(kv_indptr[r + 1] - kv_indptr[r]);
+      const uint64_t w_end = w_beg + pages_r;
+      if (d > w_beg && d < w_end) {
+        const uint64_t left = d - w_beg;
+        const uint64_t right = w_end - d;
+        if (pages_r < min_split_pages || std::min(left, right) < min_piece_pages) {
+          uint64_t snapped = (left <= right) ? w_beg : w_end;
+          d = std::max(snapped, cuts[c - 1]);
+        }
+      }
+    }
+    cuts[c] = d;
+  }
+  cuts[num_ctas_per_head] = total_work;
+
+  struct Seg {
+    uint32_t p0, p1;
+  };
+  std::vector<std::vector<Seg>> row_segs(R);
+  for (uint32_t c = 0; c < num_ctas_per_head; ++c) {
+    const uint64_t d0 = cuts[c];
+    const uint64_t d1 = cuts[c + 1];
+    if (d0 >= d1) continue;
+    const uint32_t r0 = find_row(d0);
+    const uint32_t r1 = find_row(d1 - 1);
+    for (uint32_t r = r0; r <= r1; ++r) {
+      const uint64_t w_beg = work_indptr[r];
+      const uint64_t pages_r = static_cast<uint64_t>(kv_indptr[r + 1] - kv_indptr[r]);
+      const uint64_t w_end = w_beg + pages_r;
+      const uint64_t c0 = std::max(d0, w_beg);
+      const uint64_t c1 = std::min(d1, w_end);
+      if (c0 < c1) {
+        row_segs[r].push_back(
+            {static_cast<uint32_t>(c0 - w_beg), static_cast<uint32_t>(c1 - w_beg)});
+      }
+    }
+  }
+
+  tasks_out.clear();
+  slot_indptr_out.assign(R + 1, 0);
+  int32_t cur_slot = 0;
+  for (uint32_t r = 0; r < R; ++r) {
+    const uint32_t len = static_cast<uint32_t>(seq_lens[r]);
+    const auto& segs = row_segs[r];
+    if (segs.size() == 1) {
+      tasks_out.push_back({static_cast<int32_t>(r), 0, len, -1});
+      slot_indptr_out[r + 1] = cur_slot;
+    } else {
+      for (const auto& sg : segs) {
+        const uint32_t t0 = sg.p0 * page_size;
+        const uint32_t t1 = std::min(len, sg.p1 * page_size);
+        tasks_out.push_back({static_cast<int32_t>(r), t0, t1, cur_slot++});
+      }
+      slot_indptr_out[r + 1] = cur_slot;
+    }
+  }
+  total_tmp_slots_out = cur_slot;
+}
+
 __device__ __forceinline__ uint32_t BinarySearchRow(
     const int32_t* __restrict__ kv_indptr, uint32_t num_rows, uint64_t w) {
   uint32_t lo = 0, hi = num_rows;
@@ -388,7 +476,7 @@ __global__ void InKernelMergePathDecodeKernel(
   }
 }
 
-// 5. Sort + LPT (SELL-C-sigma -> Decode, C = 4 warps/CTA, atomicAdd LPT)
+// 5. Sort + LPT (SELL-C-sigma -> Decode, C = 4 warps/CTA, global 1D atomicAdd LPT)
 inline void BuildSortLptPermutation(const std::vector<int32_t>& seq_lens,
                                     uint32_t sigma,
                                     std::vector<int32_t>& perm_out) {
@@ -445,7 +533,50 @@ __global__ void SortLptWarpDecodeKernel(
                         lane * kVecSize);
 
         flashinfer::state_t<kVecSize> st;
-        for (uint32_t t = 0; t < kv_len; ++t) {
+        constexpr uint32_t kTile = 4;
+        uint32_t t = 0;
+        for (; t + kTile <= kv_len; t += kTile) {
+          flashinfer::vec_t<float, kVecSize> k_vecs[kTile];
+          flashinfer::vec_t<float, kVecSize> v_vecs[kTile];
+#pragma unroll
+          for (uint32_t u = 0; u < kTile; ++u) {
+            const uint32_t tok = t + u;
+            const uint32_t p_rel = tok / page_size;
+            const uint32_t tok_in_page = tok % page_size;
+            const int32_t phys_page = params.paged_kv.indices[p_begin + p_rel];
+            const size_t kv_off =
+                static_cast<size_t>(phys_page) * params.paged_kv.stride_page +
+                static_cast<size_t>(kv_head_idx) * params.paged_kv.stride_h +
+                static_cast<size_t>(tok_in_page) * params.paged_kv.stride_n +
+                lane * kVecSize;
+            k_vecs[u].cast_load(params.paged_kv.k_data + kv_off);
+            v_vecs[u].cast_load(params.paged_kv.v_data + kv_off);
+          }
+#pragma unroll
+          for (uint32_t u = 0; u < kTile; ++u) {
+            float logit = 0.0f;
+#pragma unroll
+            for (uint32_t i = 0; i < kVecSize; ++i) {
+              logit += q_vec[i] * k_vecs[u][i];
+            }
+#pragma unroll
+            for (uint32_t off = 16; off > 0; off >>= 1) {
+              logit += flashinfer::math::shfl_xor_sync(logit, off);
+            }
+            logit *= sm_scale_log2;
+
+            const float m_prev = st.m;
+            st.m = max(st.m, logit);
+            const float o_scale = flashinfer::math::ptx_exp2(m_prev - st.m);
+            const float p = flashinfer::math::ptx_exp2(logit - st.m);
+            st.d = st.d * o_scale + p;
+#pragma unroll
+            for (uint32_t i = 0; i < kVecSize; ++i) {
+              st.o[i] = st.o[i] * o_scale + p * v_vecs[u][i];
+            }
+          }
+        }
+        for (; t < kv_len; ++t) {
           const uint32_t p_rel = t / page_size;
           const uint32_t tok_in_page = t % page_size;
           const int32_t phys_page = params.paged_kv.indices[p_begin + p_rel];
@@ -480,6 +611,7 @@ __global__ void SortLptWarpDecodeKernel(
             st.o[i] = st.o[i] * o_scale + p * v_vec[i];
           }
         }
+
         st.normalize();
         st.o.cast_store(params.o +
                         (static_cast<size_t>(r) * params.num_qo_heads +
