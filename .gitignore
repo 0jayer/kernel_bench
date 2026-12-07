@@ -1,0 +1,52 @@
+# Python virtual environment and caches
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.egg-info/
+
+# Build output
+build/
+out/
+cmake-build-*/
+bin/
+
+# Compiled objects and binaries
+*.o
+*.obj
+*.a
+*.so
+*.dll
+*.exe
+*.lib
+*.pyd
+
+# CUDA artifacts
+*.cubin
+*.fatbin
+*.ptx
+*.ii
+*.i
+*.ptxas
+*.nsys-rep
+*.ncu-rep
+
+# IDE and OS files
+.vscode/
+.idea/
+.DS_Store
+
+# Large data and model files (adjust to your project)
+*.bin
+*.pt
+*.pth
+*.npy
+data/
+
+matrices/*
+!matrices/profile.csv
+
+compile_commands.json
+
+PROJECT_LOG.md
+PROJECT_LOG.md
