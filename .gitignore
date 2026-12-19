@@ -49,3 +49,4 @@ matrices/*
 compile_commands.json
 
 PROJECT_LOG.md
+.hf_cache/
