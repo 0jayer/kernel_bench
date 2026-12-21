@@ -207,3 +207,39 @@ target_compile_options(kv_decode_longbench_bench PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
   $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
 )
+
+# 12) Milestone 3A: SIMT GQA saturation diagnostic (decode.cuh, g in {1, 4, 8})
+add_executable(kv_decode_gqa_simt_bench src/kv_decode_gqa_simt_bench.cu)
+
+target_include_directories(kv_decode_gqa_simt_bench PRIVATE
+  ${CMAKE_CURRENT_SOURCE_DIR}/include
+)
+
+target_link_libraries(kv_decode_gqa_simt_bench PRIVATE
+  CUDA::cudart
+  flashinfer_headers
+  nvbench::nvbench
+)
+
+target_compile_options(kv_decode_gqa_simt_bench PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
+)
+
+# 12b) Milestone 3A Step 2: Q_FP32 (true vs false) register/occupancy/latency check
+add_executable(kv_m3a_qfp32_check src/kv_m3a_qfp32_check.cu)
+target_include_directories(kv_m3a_qfp32_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(kv_m3a_qfp32_check PRIVATE CUDA::cudart flashinfer_headers)
+target_compile_options(kv_m3a_qfp32_check PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
+)
+
+# 12c) Milestone 3A Step 3: Host_MP_Blind vs Snap threshold check (g in {1,4,8})
+add_executable(kv_m3a_snap_check src/kv_m3a_snap_check.cu)
+target_include_directories(kv_m3a_snap_check PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(kv_m3a_snap_check PRIVATE CUDA::cudart flashinfer_headers)
+target_compile_options(kv_m3a_snap_check PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
+)
