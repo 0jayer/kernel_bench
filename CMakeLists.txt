@@ -243,3 +243,30 @@ target_compile_options(kv_m3a_snap_check PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
   $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
 )
+
+# 13a) Milestone 3B Step 1: Probe unmodified FlashInfer PrefillPlan + TC16 behavior
+add_executable(kv_m3b_prefill_probe src/kv_m3b_prefill_probe.cu)
+target_include_directories(kv_m3b_prefill_probe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(kv_m3b_prefill_probe PRIVATE CUDA::cudart flashinfer_headers)
+target_compile_options(kv_m3b_prefill_probe PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
+)
+
+# 13b) Milestone 3B Step 2: Parity gate for true 2D Merge-Path on Tensor-Core prefill.cuh
+add_executable(kv_m3b_tc_verify src/kv_m3b_tc_verify.cu)
+target_include_directories(kv_m3b_tc_verify PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(kv_m3b_tc_verify PRIVATE CUDA::cudart flashinfer_headers)
+target_compile_options(kv_m3b_tc_verify PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
+)
+
+# 13c) Milestone 3B Step 3: Fair Steady+Dynamic Tensor-Core 2D Merge-Path benchmark
+add_executable(kv_decode_gqa_tc_bench src/kv_decode_gqa_tc_bench.cu)
+target_include_directories(kv_decode_gqa_tc_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(kv_decode_gqa_tc_bench PRIVATE CUDA::cudart flashinfer_headers nvbench::nvbench)
+target_compile_options(kv_decode_gqa_tc_bench PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
+)
