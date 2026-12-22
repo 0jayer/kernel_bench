@@ -1,0 +1,4 @@
+Model,DType,B,Eager_NonAttn_ms,CUDAGraph_NonAttn_ms,PyTorch_LaunchGap_ms
+Qwen/Qwen3-4B,float16,4,23.0855,22.6655,0.42
+Qwen/Qwen3-4B,float16,16,23.6087,23.2297,0.379
+Qwen/Qwen3-4B,float16,64,25.7937,25.4324,0.3613

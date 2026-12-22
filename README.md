@@ -1,65 +1,114 @@
 # From SpMV to PagedAttention: Load-Balanced Scheduling for Dynamic GPU KV-Cache Decode
 
-> **Project Log, Technical Documentation & Session Handoff** (Updated: Dec 21, 2026 — Branch: `m3a-gqa-simt-complete`)
+> **Project Documentation, Reproducible Quickstart & Full Session Handoff** (Updated: Dec 22, 2026)
 
-## 1. Project Goal, Layer & Research Design
+Dynamic KV-cache pruning (`Ada-KV`, `Twilight`) and mixed-length continuous batching create wildly uneven `(request, kv_head)` lengths over scattered physical pages—structurally identical to **Sparse Matrix-Vector Multiplication (SpMV)**. This repository adapts classical SpMV load-balancing schedulers (`Sort+LPT`, `Paged ELL`, and CPU/GPU `2D Merge-Path`) over **zero-copy `HND`/`NHD` paged KV storage** while holding **FlashInfer `0.7.6`'s inner loops completely fixed** (`decode.cuh` SIMT and `prefill.cuh` Tensor-Core `CTA_TILE_Q = 16`).
 
-### What Layer We Work On
+It includes:
+1. Full controlled **C++ / NVBench / Nsight Compute (`ncu`)** studies across Phase 1 (FP64 SpMV + CG), Exp 1–2 (`g = 1` SIMT + real `ShareGPT` / `Qwen3-4B` / `LongBench-v2` traces), Exp 3A (GQA SIMT `decode.cuh`), Exp 3B (GQA Tensor-Core `prefill.cuh`), and a **36-layer `Qwen3-4B` replay**.
+2. A **pip-installable PyTorch CUDA extension (`kv_sched`)** with a drop-in FlashInfer-compatible wrapper (`MergePathDecodeWrapper`) that supports `FP16`/`BF16`, `HND`/`NHD`, dynamic SM scaling, and **full-step `torch.cuda.CUDAGraph`**.
+3. A **live `Qwen/Qwen3-4B` paged-KV decode engine (`examples/live_qwen3_engine.py`)** proving **`+18.1%` real end-to-end `tok/s`** (`+15.5%` even vs. FlashInfer's CUDA Graph mode) with **`cos = 0.999998`** logit parity and **`100.0%` top-1 agreement** at `32K` context.
+
+---
+
+## Quickstart: Install & Test `kv_sched` in 3 Commands
+
+Requires an NVIDIA GPU (`sm_80+` Ampere/Ada/Hopper/Blackwell), CUDA Toolkit, PyTorch, `flashinfer-python`, `transformers`, and `ninja`.
+
+```bash
+# 1) Build & install the PyTorch CUDA extension (auto-discovers FlashInfer headers in your active env)
+uv pip install -e . --no-build-isolation --python .venv/bin/python
+# (or with pip: pip install -e . --no-build-isolation)
+
+# 2) Verify numerical parity (FP16/BF16, HND/NHD, page_size 1/16, g=1/4/8, CUDAGraph replay)
+.venv/bin/python tests/test_kv_sched.py
+
+# 3) Run live Qwen/Qwen3-4B quality & throughput comparison (sdpa vs flashinfer vs kv_sched)
+HF_HUB_OFFLINE=1 HF_HOME=/home/ojayer/cuda_work/.hf_cache \
+  .venv/bin/python examples/live_qwen3_engine.py --mode verify
+
+PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+HF_HUB_OFFLINE=1 HF_HOME=/home/ojayer/cuda_work/.hf_cache \
+  .venv/bin/python examples/live_qwen3_engine.py --mode bench --long-len 32768 --batch-size 16 --max-new-tokens 64
+```
+
+### Python API (`kv_sched`)
+```python
+import kv_sched
+
+# Direct CUDAGraph-safe paged decode (supports FP16/BF16, HND/NHD, head_dim in {64, 128})
+out = kv_sched.paged_decode(
+    q, k_cache, v_cache, kv_indptr, kv_indices, kv_last_page_len,
+    kv_layout="NHD",  # or "HND"
+)
+
+# Drop-in replacement for flashinfer.BatchDecodeWithPagedKVCacheWrapper (zero CPU planning!)
+wrapper = kv_sched.MergePathDecodeWrapper(
+    float_workspace, kv_layout="NHD", use_cuda_graph=True,
+    paged_kv_indptr_buffer=indptr_buf,
+    paged_kv_indices_buffer=indices_buf,
+    paged_kv_last_page_len_buffer=last_len_buf,
+)
+wrapper.plan(indptr, indices, last_len, num_qo_heads=32, num_kv_heads=8, head_dim=128, page_size=16,
+             q_data_type=q.dtype, kv_data_type=k_cache.dtype)
+out = wrapper.run(q, (k_cache, v_cache))
+```
+
+---
+
+## 1. Research Design & Layer Isolation
+
 ```text
 [1] LLM Model (Qwen3-4B / Llama-3 weights & math)      ← Unchanged
 [2] Pruning / Eviction Policy (Ada-KV, Twilight)       ← Unchanged (inputs/traces)
-[3] Inference Engine (vLLM, SGLang, SparseEngine)      ← Unchanged (optional plugin in Phase 4)
+[3] Inference Engine (vLLM, SGLang, SparseEngine)      ← Unchanged (optional adapter)
 [4] Attention Kernel  ├─ Memory layout & math loop     ← HELD FIXED (FlashInfer 0.7.6 exact code)
                       └─ CTA WORK SCHEDULER            ← ★ THIS PROJECT ★
 ```
 
-* **Core Idea:** Dynamic KV-cache pruning (`Ada-KV`, `Twilight`) and continuous batching create wildly uneven `(request, kv_head)` lengths over scattered physical pages—structurally identical to **Sparse Matrix-Vector Multiplication (SpMV)**. We adapt classical SpMV schedulers (`Sort+LPT`, `Paged ELL`, and CPU/GPU `2D Merge-Path`) over **zero-copy `HND` paged KV storage** and **FlashInfer `0.7.6`'s invariant inner loops** (`decode.cuh` SIMT and `prefill.cuh` Tensor Core `CTA_TILE_Q = 16` + `MergeStates`), comparing against:
-  * **FlashInfer** (`DecodePlanImpl` / `PrefillPlan` CPU dynamic planner)
-  * **Tangram** (`Tangram_AOT` offline static split map)
+* **Baselines compared:**
+  * **FlashInfer `0.7.6`** (`DecodePlanImpl` / `PrefillPlan` CPU dynamic planner, and `BatchDecodeWithPagedKVCacheWrapper(use_tensor_cores=True)`)
+  * **Tangram** (`Tangram_AOT` offline static split map calibrated honestly on Layer-0 pilot half)
   * **SparseEngine / SGLang** (`FixedGrid_SplitK` 3D grid)
-  * **Classic SpMV baselines** (`Warp-per-Row`, `CTA-per-Row`, `Paged_ELL`, `Sort_LPT`)
-* **4-Experiment Structure:**
-  1. **Exp 1 — SpMV → PagedAttention Transfer & Breakdown** (`H2`) — **DONE**
-  2. **Exp 2 — Controlled Scheduler Isolation at `g = 1` SIMT** (`H1a, H1b`, synthetic + real `ShareGPT` 93.5K + real `Qwen3-4B` 4K & `LongBench-v2` 10K–24.5K + Python `.plan()`) — **DONE**
-  3. **Exp 3 — Modern GQA `g ∈ {1, 4, 8}`: SIMT Saturation (`M3A`, DONE) & Tensor-Core `prefill.cuh` Scheduling (`M3B`, NEXT)** (`H3a, H3b`)
-  4. **Exp 4 — PyTorch CUDA Extension / `SparseEngine` Plugin & End-to-End `Qwen3-4B` Demo** — **OPTIONAL CAPSTONE**
-* **Engineering Rule:** Reuse production NVIDIA/CUDA & FlashInfer headers (`cuSPARSE`, `cuBLAS`, `Thrust`, `CUB`, `NVBench`, `NVTX3`, `ncu`, `flashinfer 0.7.6`) so inner-loop microarchitecture remains strictly controlled.
+  * **Classic SpMV schedulers** (`Warp-per-Row`, `CTA-per-Row`, `Paged_ELL`, `Sort_LPT`)
+* **Our adapted schedulers:**
+  * `Host_MergePath` / `Host_MP_TC` (CPU 2D Merge-Path, blind & page-snapped)
+  * `Dev_MergePath` / `Dev_MP_TC` (512-thread CUB `BlockScan` GPU planner, `CUDAGraph_OK = 1`)
+  * `InKern_MergePath` (fused persistent SIMT single-launch kernel with `O(1)` boundary fixup, `CUDAGraph_OK = 1`)
 
 ---
 
-## 2. Progress Snapshot (How Far We Are / How Much Is Left)
+## 2. Progress Snapshot
 
 | Phase / Milestone | Status | Key Artifact / Result |
 |---|---|---|
-| **Phase 1:** 5 FP64 SpMV kernels + CG solver (`10` SuiteSparse matrices) | ✅ **Done** | Verified vs. `cuSPARSE` (`3.1e-16`–`1.23e-15` bwd err), `FORMAT_GUIDE.md` |
-| **Step 0:** Python `sm_120` FlashInfer gate (`g ∈ {1,4,8}`, `Bc ∈ {1..64}`) | ✅ **Done** | 30/30 PASS (`max_err <= 0.00195`) |
-| **M2.1:** C++ `kv_verify` & `sched_verify` parity gates | ✅ **Done** | 45/45 PASS (`max_err <= 0.00049`) |
-| **M2.2:** Tier 1 `g=1` synthetic core sweep + `ncu` profiling | ✅ **Done** | 336/336 PASS (`results/kv_decode_tier1_g1.csv`, `ncu_m22_summary.csv`) |
-| **M2.3:** Tier 2 baselines (`ELL`, `Warp`, `CTA`, `FixedGrid_SplitK`), `Bc`, pruning, wave-cap | ✅ **Done** | 318/318 PASS (`results/kv_decode_tier2_g1.csv`) |
-| **Exp 2 Real Traces (4K):** Full `ShareGPT` (93.5K) + `Qwen3-4B` (`64` prompts `<=4K`) | ✅ **Done** | 168/168 PASS (`results/kv_decode_real_traces_g1.csv`, `real_traces_g1_summary.png`) |
-| **Exp 2 Real Traces (LongBench-v2):** All 503 analyzed; `74` untruncated `10K–24.5K` via `Qwen3-4B` + `All503_131K` + honest L0 Tangram calibration | ✅ **Done** | 322 run + 28 VRAM-skipped (`results/kv_decode_longbench_g1.csv`, `longbench_v2_g1_summary.png`) |
-| **Exp 2 Python `.plan()` Bridge:** Stock Python `flashinfer.plan()` timing (`g=1, 4`) | ✅ **Done** | `50–68 µs/layer` (`1.80–2.43 ms` per 36 layers) |
-| **M3A (Exp 3A):** SIMT GQA (`decode.cuh`, `g ∈ {1,4,8}`): sweep + `ncu` + `Fixup` bytes + `Q_FP32` + `Snap` + `issue_active` | ✅ **Done** | 270/270 PASS (`kv_decode_m3a_simt_gqa.csv`, `ncu_m3a_summary.csv`, `m3a_simt_gqa_summary.png`) |
-| **M3B (Exp 3B):** Tensor-Core `prefill.cuh` (`CTA_TILE_Q=16`, `g ∈ {1,4,8}`) — **step by step** | ⏳ **Next** | Step 1: `PrefillPlan` probe; Step 2: true 2D Merge-Path wrapper; Step 3: fair Steady+Dynamic sweep |
-| **M4:** Synthesis, paper draft, optional PyTorch/`SparseEngine` E2E `Qwen3-4B` plugin | ⏳ **Pending** | Transfer matrix, selection guide, manuscript |
+| **Phase 1:** 5 FP64 SpMV kernels + CG solver (`10` SuiteSparse matrices) | ✅ Done | Verified vs. `cuSPARSE` (`3.1e-16`–`1.23e-15` bwd err) |
+| **Step 0:** Python `sm_120` FlashInfer gate (`g ∈ {1,4,8}`, `Bc ∈ {1..64}`) | ✅ Done | `30/30` PASS (`max_err <= 0.00195`) |
+| **M2.1:** C++ `kv_verify` & `sched_verify` parity gates | ✅ Done | `45/45` PASS (`max_err <= 0.00049`) |
+| **M2.2:** Tier 1 `g=1` synthetic sweep + `ncu` | ✅ Done | `336/336` PASS (`kv_decode_tier1_g1.csv`, `ncu_m22_summary.csv`) |
+| **M2.3:** Tier 2 baselines (`ELL`, `Warp`, `CTA`, `FixedGrid_SplitK`), `Bc`, pruning, wave-cap | ✅ Done | `318/318` PASS (`kv_decode_tier2_g1.csv`) |
+| **Exp 2 Real (4K):** Full `ShareGPT` (93.5K) + `Qwen3-4B` (`<=4K`) | ✅ Done | `168/168` PASS (`kv_decode_real_traces_g1.csv`) |
+| **Exp 2 Real (LongBench-v2):** `74` untruncated `10K–24.5K` + `All503_131K` + honest L0 Tangram | ✅ Done | `322` run + `28` VRAM-skipped (`kv_decode_longbench_g1.csv`) |
+| **Exp 2 Python `.plan()` Bridge:** Stock Python `flashinfer.plan()` timing | ✅ Done | `50.1–57.9 µs/L` (`g=1`), `51.2–67.5 µs/L` (`g=4`, `1.84–2.43 ms/36L`) |
+| **M3A (Exp 3A):** SIMT GQA (`decode.cuh`, `g ∈ {1,4,8}`): sweep + `ncu` + `Q_FP32` + `Snap` | ✅ Done | `270/270` PASS (`kv_decode_m3a_simt_gqa.csv`, `ncu_m3a_summary.csv`, `m3a_simt_gqa_summary.png`) |
+| **M3B (Exp 3B):** Tensor-Core `prefill.cuh` (`CTA_TILE_Q=16`, `g ∈ {1,4,8}`) + `ncu` | ✅ Done | `540/540` PASS (`kv_decode_m3b_tc_gqa.csv`, `ncu_m3b_summary.csv`, `m3b_tc_gqa_summary.png`, `FLASHINFER_AUDIT.md`) |
+| **Plan A (36L Replay):** Real `Qwen3-4B` non-attn + 36L (`L0..L35`) attn+plan replay | ✅ Done | `qwen3_4b_non_attn.csv`, `qwen3_4b_36layer_attn.csv`, `qwen3_4b_e2e_summary.png` |
+| **PyTorch Extension (`kv_sched`):** pip-installable C++20/CUDA op + `MergePathDecodeWrapper` | ✅ Done | `tests/test_kv_sched.py` `6/6` PASS (`FP16`/`BF16`, `HND`/`NHD`, `CUDAGraph`) |
+| **Live `Qwen3-4B` Engine:** End-to-end real generation (`16K` & `32K` skewed `B=16`, `BF16`) | ✅ Done | **`+18.1%` `tok/s`** vs. `FI_Eager`, **`+15.5%`** vs. `FI_Graph`, `cos=0.999998`, `100%` top-1 |
+| **M4 (Optional / Final):** Paper manuscript draft; optional isolated `SparseEngine` venv run | ⏳ Next | Transfer matrix, selection guide, manuscript |
 
 ---
 
 ## 3. Hardware & Software Environment
 
-* **Workstation:** Linux (`/home/ojayer/cuda_work`; local reference clone of SparseEngine at `~/Experiment/SparseEngine`)
-* **GPU:** NVIDIA GeForce RTX 5060 Ti (`sm_120` Blackwell, 36 SMs, 2572 MHz boost, ~23.7 TFLOP/s FP32, ~0.37 TFLOP/s FP64, 47.4–94.9 TFLOP/s dense BF16/FP16 Tensor Core, 32 MiB L2, **448 GB/s** GDDR7 peak, **15,847 MiB** VRAM [~14,957 MiB free], no ECC)
-* **System RAM:** **14 GiB** total (`~10 GiB` available, `15 GiB` swap) — keep CPU offloading disabled when VS Code is open.
+* **GPU:** NVIDIA GeForce RTX 5060 Ti (`sm_120` Blackwell, `36` SMs, `2572 MHz` boost, `~23.7 TFLOP/s` FP32, `47.4–94.9 TFLOP/s` BF16/FP16 TC, `32 MiB` L2, **`448 GB/s` GDDR7 peak**, **`15,847 MiB` VRAM** [`15.48 GiB` usable])
+* **System RAM:** **`14 GiB`** (`~10 GiB` available, `15 GiB` swap)
 * **Toolchain:**
-  * CMake `>= 3.31`, CUDA Toolkit `13.1` (`V13.1.115`), C++17 / CUDA 17, `-DCMAKE_CUDA_ARCHITECTURES=120`
+  * CMake `>= 3.31`, CUDA Toolkit `13.1` (`V13.1.115`), C++17 (CMake benchmarks) / **C++20** (PyTorch `2.14` extension)
   * `.venv` (`uv`): `torch 2.14.1+cu130`, `flashinfer 0.7.6`, `ninja`, `transformers 5.27.1`, `datasets 5.2.0`, `huggingface-hub 2.7.0`, `tokenizers 0.23.3`, `pyarrow 26.0.1`
-  * FlashInfer headers: `.venv/lib/python3.12/site-packages/flashinfer/data/` (`include/`, `cutlass/include/`, `spdlog/include/`)
-  * HuggingFace cache (local override): `/home/ojayer/cuda_work/.hf_cache` (use `HF_HOME=/home/ojayer/cuda_work/.hf_cache HF_HUB_OFFLINE=1`; default system `HF_HOME` pointed to unwritable `/run/media/ojayer/11EFB8A608BB93BC/hf_cache`).
-  * Cached HF assets (do **NOT** commit to Git):
-    * `Qwen/Qwen3-4B` (BF16, `8.04 GB`, ungated, `36` layers, `H_qo=32`, `H_kv=8`, `D=128`, **`g=4` GQA**, `max_position_embeddings=40960`, `rope_type=default`)
-    * `anon8231489123/ShareGPT_Vicuna_unfiltered/ShareGPT_V3_unfiltered_cleaned_split.json` (`94,145` entries; canonical vLLM/SGLang/FlashInfer benchmark dataset)
-    * `THUDM/LongBench-v2/data.json` (`503` prompts total)
-  * `fast_matrix_market v1.7.6` and `NVIDIA/nvbench` (`main`, linked as `nvbench::nvbench`) via CMake `FetchContent`
+  * HuggingFace cache (local override, **NOT** committed): `HF_HOME=/home/ojayer/cuda_work/.hf_cache HF_HUB_OFFLINE=1`
+  * Cached HF assets: `Qwen/Qwen3-4B` (BF16, `8.04 GB`, `36` layers, `H_qo=32`, `H_kv=8`, `D=128`, `g=4`), `ShareGPT_V3_unfiltered_cleaned_split.json`, `THUDM/LongBench-v2/data.json`
+  * Local reference clone: `~/Experiment/SparseEngine` (separate from this repo)
 
 ---
 
@@ -67,240 +116,176 @@
 
 ```text
 /home/ojayer/cuda_work/
-├── CMakeLists.txt                              # All Phase 1 + Phase 2 + Real/LongBench + M3A targets
+├── CMakeLists.txt                              # Phase 1 + Phase 2 + M3A + M3B + Plan A targets
+├── setup.py                                    # Auto-discovers FlashInfer headers; builds kv_sched._C (C++20)
+├── FLASHINFER_AUDIT.md                         # Verified source audit of FlashInfer 0.7.6 scheduler/decode/prefill
+├── csrc/
+│   └── kv_sched_torch.cu                       # PyTorch CUDA op (FP16/BF16, HND/NHD, D={64,128}, dynamic SMs)
+├── python/kv_sched/
+│   └── __init__.py                             # MergePathWorkspace, paged_decode, MergePathDecodeWrapper
+├── tests/
+│   └── test_kv_sched.py                        # 6/6 PyTorch SDPA parity + CUDAGraph replay tests
+├── examples/
+│   └── live_qwen3_engine.py                    # Real Qwen3-4B paged-KV engine (--mode verify / --mode bench)
 ├── include/
-│   ├── check.cuh                               # CUDA/cuSPARSE/cuBLAS check macros
-│   ├── csr_loader.hpp                          # Phase 1 canonical 0-based FP64 CSR loader + CpuRef
-│   ├── spmv_kernels.cuh                        # Phase 1 umbrella header
-│   ├── kernels/                                # csr_scalar, csr_vector, ell, sell_c_sigma, merge_csr
+│   ├── check.cuh / csr_loader.hpp / spmv_kernels.cuh / kernels/
 │   └── decode/
-│       ├── unified_simt_inner.cuh              # UnifiedSimtSliceDevice (decode.cuh:445-620), MergeSplitSlotsKernel, MergePathBoundaryFixupKernel
-│       ├── schedulers.cuh                      # Tier 1 + Tier 2 custom schedulers + 512-thread CUB BlockScan OnDeviceMergePathPlanKernel
-│       └── trace_loader.hpp                    # Plain-text .trace file loader (request + group_varlen + offline ratios)
+│       ├── unified_simt_inner.cuh              # UnifiedSimtSliceDevice, MergeSplitSlotsKernel, MergePathBoundaryFixupKernel
+│       ├── unified_tc_inner.cuh                # UnifiedTcSliceDevice, UnifiedTcTaskKernel, UnifiedTcTaskDispatched (M3B)
+│       ├── schedulers.cuh                      # Tangram, Host_MP, Host_MP_Snap, Dev_MP BlockScan, InKern_MP, Tier 2
+│       └── trace_loader.hpp                    # Plain-text .trace loader (36 layers)
 ├── src/
-│   ├── cusparse_bench.cu                       # Phase 1 NVBench SpMV (10 matrices x 7 algs)
-│   ├── cg_bench.cu                             # Phase 1 cuBLAS + SpMV CG solver (5 SPD matrices)
-│   ├── kv_verify.cu                            # M2.1a/b: FlashInfer SIMT + TC16 + Group Varlen parity
-│   ├── sched_verify.cu                         # M2.1c: Custom Tier 1 scheduler parity (45/45 PASS)
-│   ├── kv_decode_bench.cu                      # M2.2: Tier 1 g=1 synthetic NVBench (336 configs)
-│   ├── kv_decode_tier2_bench.cu                # M2.3: Tier 2 baselines, Bc, pruning, wave-cap (318 configs)
-│   ├── kv_decode_real_bench.cu                 # Exp 2: ShareGPT + Qwen3-4B (<=4K) real traces, B={4,16,64,256} (168 configs)
-│   ├── kv_decode_longbench_bench.cu            # Exp 2: LongBench-v2 (10K-24.5K + All503_131K) + honest L0 Tangram (350 configs)
-│   ├── kv_decode_gqa_simt_bench.cu             # M3A: SIMT GQA g={1,4,8}, B={4,16,64} (270/270 PASS)
-│   ├── kv_m3a_qfp32_check.cu                   # M3A Step 2: Q_FP32 (true vs false) regs/occ/latency check
-│   └── kv_m3a_snap_check.cu                    # M3A Step 3: Host_MP_Blind vs Snap(16,8)/(64,32)/(128,64) sweep
+│   ├── cusparse_bench.cu / cg_bench.cu         # Phase 1 SpMV + CG
+│   ├── kv_verify.cu / sched_verify.cu          # M2.1 parity gates
+│   ├── kv_decode_bench.cu                      # M2.2 Tier 1 g=1 synthetic NVBench
+│   ├── kv_decode_tier2_bench.cu                # M2.3 Tier 2 baselines, Bc, pruning, wave-cap
+│   ├── kv_decode_real_bench.cu                 # Exp 2 ShareGPT + Qwen3-4B (<=4K)
+│   ├── kv_decode_longbench_bench.cu            # Exp 2 LongBench-v2 (10K-24.5K + All503_131K)
+│   ├── kv_decode_gqa_simt_bench.cu             # M3A SIMT GQA g={1,4,8}
+│   ├── kv_m3a_qfp32_check.cu                   # M3A Q_FP32 ablation
+│   ├── kv_m3a_snap_check.cu                    # M3A Snap ablation
+│   ├── kv_m3b_prefill_probe.cu                 # M3B Step 1: unmodified PrefillPlan + TC16 probe
+│   ├── kv_m3b_tc_verify.cu                     # M3B Step 2: 45/45 parity gate for TC16 2D Merge-Path
+│   ├── kv_decode_gqa_tc_bench.cu               # M3B Step 3: 540-point Steady+Dynamic TC16 NVBench sweep
+│   └── kv_decode_36layer_bench.cu              # Plan A Step A2: 36-layer (L0..L35) Qwen3-4B attn+plan replay
 ├── scripts/
-│   ├── summarize_results.py                    # Phase 1 CSV/Markdown merger
-│   ├── run_ncu_m22.sh / parse_ncu_m22.py       # M2.2 18-config Nsight Compute runner & parser
-│   ├── extract_real_traces.py                  # Extracts ShareGPT 256 sample + Qwen3-4B 4K AdaKV/Twilight traces
-│   ├── analyze_sharegpt_full.py                # Tokenizes all 93,503 ShareGPT chats -> stratified 256 trace + plot
-│   ├── visualize_traces.py                     # 4-panel trace overview (ShareGPT, AdaKV L18, Twilight L18, 36 layers)
-│   ├── visualize_real_bench.py                 # 6-panel plots + tables for results/kv_decode_real_traces_g1.csv
-│   ├── analyze_longbench_v2.py                 # Length inspection across all 503 LongBench-v2 prompts
-│   ├── visualize_longbench_v2.py               # Domain/tag boxplot & log-rank curve for all 503 prompts
-│   ├── extract_longbench_traces.py             # Qwen3-4B chunked-prefill capture on 74 untruncated <=24K prompts + All503_131K
-│   ├── debug_vram.py                           # Per-prompt CUDA VRAM allocation/leak diagnostic
-│   ├── bench_flashinfer_python_plan.py         # Stock Python flashinfer.plan() latency (g=1,4; B=4..256; 36L projection)
-│   ├── visualize_longbench_bench.py            # 6-panel plots + tables for results/kv_decode_longbench_g1.csv
-│   ├── visualize_m3a_simt.py                   # 6-panel M3A GQA SIMT summary plot
-│   └── run_ncu_m3a.sh / parse_ncu_m3a.py       # M3A 12-config Nsight Compute runner & parser
-├── traces/                                     # Plain-text integer length traces + overview PNGs
-└── results/                                    # Verified CSVs, raw NCU logs, summary PNGs
+│   ├── run_ncu_m22.sh / parse_ncu_m22.py       # M2.2 NCU runner & parser
+│   ├── run_ncu_m3a.sh / parse_ncu_m3a.py       # M3A NCU runner & parser
+│   ├── run_ncu_m3b.sh / parse_ncu_m3b.py       # M3B NCU runner & parser
+│   ├── visualize_real_bench.py / visualize_longbench_bench.py / visualize_m3a_simt.py
+│   ├── visualize_m3b_tc.py                     # 6-panel M3B + SIMT-vs-TC16 summary figure
+│   ├── bench_flashinfer_python_plan.py         # Stock Python flashinfer.plan() overhead
+│   ├── bench_qwen3_4b_non_attn.py              # Plan A Step A1: real 36L Qwen3-4B non-attn (Eager vs CUDAGraph)
+│   └── visualize_e2e_qwen3_4b.py               # Plan A Step A3: 4-panel TPOT & tok/s summary
+├── traces/                                     # Plain-text integer length traces + PNG overviews
+└── results/                                    # Verified CSVs, NCU logs & summary PNGs
 ```
 
 ---
 
-## 5. Exact Build & Run Commands
+## 5. Key Verified Results
+
+### A. Phase 1 & Exp 2 (`g = 1` SIMT)
+* **Phase 1 (FP64 SpMV):** `SELL_C_Sigma` hit `112.77 GFLOP/s` (`1.866×` vs. cuSPARSE) on `rma10`, collapsed to `2–4%` on `webbase-1M` (fixed by `Merge_CSR` at `29.71 GFLOP/s`). Wrong-format CG penalty: `2.2×–3.6×`.
+* **M2.2/M2.3 (`g = 1`):** `InKern_MergePath` reached **`420.89 GB/s` (`93.94%`)** in NVBench (`96.01%` in `ncu`, `Imbal = 1.003`). `FlashInfer` forced `split_kv = 0` for `B >= 16`, stalling at `Imbal = 3.802` (`1.29×–1.33×` slower on `Extreme_Outlier`, `1.37×–1.48×` slower at `Bc = 4/1`). `Sort_LPT` collapsed to `6.4%` BW; `Paged_ELL` suffered `4.14×–51.36×` metadata bloat.
+* **Real Traces (`ShareGPT`, `Qwen3-4B <=4K`, `LongBench-v2 10K–24.5K`):** `InKern_MergePath` beat both C++ `FlashInfer_Cxx` Dynamic and honestly-calibrated `Tangram_AOT` on **`22/23` LongBench-v2 points** (`LBv2_Twilight B=16`: `1.225×` vs. FI, `1.159×` vs. Tangram; `All503_131K B=16`: **`425.7 GB/s` = `95.02%` peak**).
+* **Python `flashinfer.plan()` overhead:** `50.1–57.9 µs/layer` (`g=1`) and **`51.2–67.5 µs/layer` (`g=4`, `1.84–2.43 ms/36L`)**.
+
+### B. M3A — SIMT GQA (`decode.cuh`, `g ∈ {1, 4, 8}`, `270/270` PASS)
+* **`Extreme_Outlier (B = 64)`:** `FlashInfer`/`Tangram` collapsed (`530 → 1,423 → 2,195 µs`, `17.2%` BW at `g=8`); `InKern_MergePath` stayed flat (`427 → 441 → 439 µs`, **`3.23×` at `g=4`**, **`5.01×` at `g=8`**).
+* **`ncu` (`B = 64`):** Zero spills (`61–72` regs); `Uniform_2048` stayed `92–96%` DRAM-bound (`issue_active 8.6% → 30.2% → 53.5%`). Fixup DRAM bytes: `0.009% → 0.411%`.
+* **`Q_FP32` check:** Setting `Q_FP32 = false` regressed `g = 8` by **`+6.3%`** (`64 → 71` regs, `8 → 7` blk/SM).
+* **`Snap(128, 64)` check:** Fully recovered `Uniform_2048` blind over-splitting penalty (`-8.1 → -23.7 → -47.6 µs`).
+
+### C. M3B — Tensor-Core GQA (`prefill.cuh`, `CTA_TILE_Q = 16`, `g ∈ {1, 4, 8}`, `540/540` PASS)
+* **Source audit (`FLASHINFER_AUDIT.md`):** `PrefillPlanImpl` hardcodes `num_blocks_per_sm = 2` (`max_grid_size = 72` on 36 SMs → `max_batch_size_if_split = 72/8 = 9` for `H_kv = 8`, `72` for Group-Varlen) and uses a single scalar `*kv_chunk_size_ptr`.
+* **Compute invariance:** On `Uniform_2048 (B = 64)`, TC16 stays flat at **`1335.7 → 1340.0 → 1339.9 µs` (`89.6–89.8%` BW)** across `g = 1 → 4 → 8`.
+* **Split cliff remains on `Extreme_Outlier` (`Steady`):**
+  * **`B = 16` (`g = 1/4/8`):** `FlashInfer_Prefill` `549.3 / 550.2 / 550.3 µs` (`57.8%` BW) vs. **`Host_MP_TC` `364.9 / 366.0 / 367.0 µs` (`1.50×`)** and **`Dev_MP_TC` `369.4 / 370.3 / 371.4 µs` (`1.48–1.49×`, `CUDAGraph_OK=1`)**.
+  * **`B = 64` (`g = 1/4/8`):** `FlashInfer_Prefill` `613.3 / 617.6 / 621.0 µs` (`~61%` BW) vs. **`Host_MP_Snap_TC` `434.4 / 439.0 / 445.5 µs` (`1.39–1.41×`)** and **`Dev_MP_TC` `438.9 / 442.6 / 449.9 µs` (`1.38–1.40×`)**.
+* **Two-regime tradeoff on real `Qwen3-4B` traces (`g = 4`):**
+  * **`LBv2_Twilight B = 16` (`R = 128 > 72`):** `Host_MP_TC` / `Dev_MP_TC` beat `FlashInfer_Prefill` by **`1.06–1.07×` (`Steady`)** and **`1.11–1.12×` (`Dynamic`)** (at `g=1`: **`1.27×` / `1.34×`**).
+  * **`B = 64` (`R = 512`, ~7 waves) in `Steady`:** `Sort_LPT_TC` (now running the full TC16 `cp.async` CTA kernel, not M3A's slow warp loop!) hits **`87.5%–89.6%` BW** (`487.2 / 357.4 / 760.0 µs`), beating `FlashInfer_Prefill` (`3–6%`) — **but** fails on `Extreme_Outlier` (`1.50×` slower) and `LBv2_Twilight B = 4` (`1.60×` slower), and breaks CUDA Graphs (`CUDAGraph_OK = 0`).
+  * **`Dynamic` mode:** At `B = 64`, `FlashInfer_Prefill` pays `24.1–28.1 µs` CPU plan + `5.3–5.8 µs` D2H (`CUDAGraph_OK = 0`). `Dev_MP_TC` pays `0 µs` CPU plan / `0 µs` D2H (`CUDAGraph_OK = 1`).
+* **M3B `ncu` (`results/ncu_m3b_summary.csv`, `g = 4`, zero spills):**
+  * Stock `FlashInfer_Prefill`: `127` regs, `37,888 B` SMEM; `UnifiedTcTaskKernel`: `128` regs, `37,888 B` SMEM, **`SpLD=0, SpST=0`**, `Occ% = 15.2–16.6%` (`2 CTAs/SM`).
+  * **`Extreme_Outlier B=16`:** `FI Imbal=5.142 (49.8% DRAM)` vs. **`Dev_MP_TC Imbal=1.036 (93.1% DRAM)`**.
+  * **`Extreme_Outlier B=64`:** `FI Imbal=2.928 (67.0% DRAM)` / `Sort_LPT Imbal=3.652 (56.6% DRAM)` vs. **`Dev_MP_TC Imbal=1.091 (92.7% DRAM)`**.
+  * **`LBv2_Twilight B=64`:** `Sort_LPT Imbal=1.002 (93.7% DRAM)` vs. `Dev_MP_TC Imbal=1.060 (92.6% DRAM)` vs. `FI Imbal=1.076 (91.3% DRAM)`.
+  * **`MergeSplitSlotsKernel`:** `81.2–237.5 KB` (`0.051%–0.230%` of DRAM, `4.4–5.4 µs`).
+  * **`OnDeviceMergePathPlanKernel`:** `17.0–18.0 KB` (`0.006%–0.023%` of DRAM, `5.6–7.8 µs`).
+
+### D. Plan A — Real 36-Layer `Qwen/Qwen3-4B` Replay (`g = 4`, `FP16`)
+* **Non-attention 36-layer compute (`qwen3_4b_non_attn.csv`, `8.04 GB` weight floor `17.95 ms`):**
+  `B=4`: `23.09 ms` (Eager) / `22.67 ms` (CUDAGraph) | `B=16`: `23.61` / `23.23 ms` | `B=64`: `25.79` / `25.43 ms`.
+* **Combined 36-layer `TPOT` & `tok/s` (`qwen3_4b_e2e_metrics.csv`, pure-C++ FlashInfer baseline — conservative, excludes Python `.plan()` tax):**
+  * `Extreme_Outlier B=16`: Attn **`1.472×`** (`18.69 → 12.70 ms`), E2E **`42.30 → 35.93 ms/tok`** (`378.2 → 445.3 tok/s`, **`+17.7%`**).
+  * `Extreme_Outlier B=64`: Attn **`1.410×`** (`21.33 → 15.12 ms`), E2E **`47.12 → 40.55 ms/tok`** (`1358.2 → 1578.1 tok/s`, **`+16.2%`**).
+  * `LBv2_Twilight B=16/64`: Attn **`1.205× / 1.077×`**, E2E **`+4.6% / +3.8%`** (`+8–11%` when including Python `.plan()`).
+  * `AdaKV_Real / Twilight_Real`: Attn **`1.057×–1.302×`**, E2E **`+2.8%–+3.9%`** (GEMMs are `80–90%` of short pruned steps).
+
+### E. Live `Qwen/Qwen3-4B` Paged-KV Engine (`BF16`, 36 Layers, Scattered `NHD` Pages, `B = 16`)
+* **Quality Gate (`--mode verify`, 4 prompts, 64 greedy tokens):**
+  * Step-0 logits: `kv_sched vs flashinfer` **`cos = 0.999973, top1 = 100.0%, mean_diff = 0.03318`** | `kv_sched vs sdpa` **`cos = 0.999963`** (matches `flashinfer vs sdpa` **`0.999962`**).
+  * 64-token greedy match: `kv_sched vs flashinfer` **`98.4%` (`252/256`)**, `kv_sched vs sdpa` **`98.8%` (`253/256`)**, `flashinfer vs sdpa` **`99.6%` (`255/256`)**.
+* **Live Throughput (`--mode bench`, `64` generated tokens, real growing KV cache):**
+
+| Context (`req0`) | `flashinfer_eager` | `flashinfer_graph` | `kv_sched_eager` | **`kv_sched_graph`** | vs. `FI_Eager` | vs. `FI_Graph` | VRAM | Logit `cos` / Top-1 |
+|---|---:|---:|---:|---:|---:|---:|---:|---|
+| **`16,383` tok** | `34.24 ms` (`467.3 tok/s`) | `33.36 ms` (`479.6 tok/s`) | `31.52 ms` (`507.6 tok/s`) | **`30.78 ms` (`519.8 tok/s`)** | **`1.112×` (`+11.2%`)** | **`1.084×` (`+8.4%`)** | `10.53 GB` (`+0.02`) | `0.999998` / `100.0%` |
+| **`32,767` tok** | `43.15 ms` (`370.8 tok/s`) | `42.23 ms` (`378.9 tok/s`) | `37.27 ms` (`429.3 tok/s`) | **`36.55 ms` (`437.8 tok/s`)** | **`1.181×` (`+18.1%`)** | **`1.155×` (`+15.5%`)** | `12.72 GB` (`+0.01`) | `0.999998` / `100.0%` |
+
+---
+
+## 6. Scheduler Selection Guide & Honest Limitations
+
+| Workload Regime | Recommended Scheduler | Why |
+|---|---|---|
+| `g = 1` SIMT (dynamic or steady) | **`InKern_MergePath`** | `94–96%` DRAM peak, zero D2H, zero task buffer, `CUDAGraph_OK = 1` |
+| GQA `g >= 4` TC16 — Dynamic / skewed / continuous batching / `Ada-KV` / `Twilight` | **`Dev_MP_TC`** (`kv_sched`) | Zero CPU `.plan()`, `CUDAGraph_OK = 1`, `1.40×–1.50×` faster on skew cliffs, `1.12×–1.34×` on `LBv2_Twilight B=16` |
+| GQA `g >= 4` TC16 — Steady, large `B` (`>=64`), low outlier skew | **`Sort_LPT_TC`** | Zero splits & zero merge traffic (`Imbal = 1.002`, `89.6%` BW); **avoid** if single rows exceed `total_work / (2*SM)` |
+
+* **Honest methodology caveats:**
+  * **TTFT vs. TPOT:** This scheduler optimizes **decode (`TPOT`, `tok/s`)**, not prefill (`TTFT`).
+  * **Model weights vs. KV VRAM:** The scheduler does not compress weights; it enables aggressive zero-copy per-head KV pruning (`~20.6 GB → ~1.3 GB` on `LBv2_Twilight B=16`) without padding bloat, freeing KV headroom for larger models/quants/batches.
+  * **Early `kv_decode_real_bench.cu` Tangram note:** `kv_decode_real_bench.cu` accidentally calibrated Tangram from the test layer; `kv_decode_longbench_bench.cu`, `kv_decode_gqa_simt_bench.cu`, and `kv_decode_gqa_tc_bench.cu` all fix this with held-out Layer-0 pilot calibration.
+  * **Wave-cap sweep (`kv_decode_tier2_bench.cu`):** `max_persistent_ctas = 36 vs. 72` keeps all 36 SMs and 448 GB/s DRAM active (persistent wave cap, not an 18-SM partition).
+  * **Known minor script quirks:** `parse_ncu_m3a.py` checks `"MergePath"` (mislabeling `InKern` as `Fixup`, fixed in `parse_ncu_m3b.py`); `run_ncu_m3b.sh` printed `TC%/Iss% = 0.00` because `ncu --query-metrics` lacked `--chip sm_120`; `kv_decode_gqa_tc_bench.cu` `Dynamic` host planners D2H into pinned buffers then pass `wl.kv_indptr`/`wl.seq_lens` (identical values; `FlashInfer_Prefill` lumps H2D enqueue inside `Plan_us`).
+
+---
+
+## 7. Problems Faced & Exact Solutions (Full Debugging Log)
+
+1. **`HF_HOME` permission denied (`/run/media/ojayer/...`):** Override with `HF_HOME=/home/ojayer/cuda_work/.hf_cache HF_HUB_OFFLINE=1`.
+2. **`device_map="cuda"` required `accelerate` + `torch_dtype` deprecated:** Replaced with `dtype=torch.bfloat16` / `float16` and `.to("cuda")`.
+3. **`extract_longbench_traces.py` OOM #1 (`1.16 GiB` `lm_head`):** Call `model.model(...)` + `model.lm_head(last_hidden_state[:, -1:, :])` on only the last token.
+4. **`DynamicCache(offloading=True)` crashed VS Code (`14 GiB` RAM):** Kept `offloading=False`, `chunk_size=1024`, `gc.collect()`, capped untruncated `LongBench-v2` at `<=24,576` tokens (`74` prompts).
+5. **`extract_longbench_traces.py` OOM #2 (dense causal mask fallback):** Kept `attn_implementation="sdpa"`, wrapped `ALL_ATTENTION_FUNCTIONS["sdpa"]`, broadcast `Q` instead of `repeat_kv`.
+6. **`extract_longbench_traces.py` OOM #3 (`14.21 GiB` Python reference leak):** Pinpointed via `debug_vram.py`; `_ = model.model(...)` kept previous `_.cache`. Fixed with `del dec_out` → `11.41 GiB` peak.
+7. **`transformers 5.27` API:** Use `cache=` instead of `past_key_values=`, `DynamicCache(config=model.config)`, `apply_chat_template(..., add_generation_prompt=True, enable_thinking=False)`.
+8. **`visualize_real_bench.py` `BWUtil` scaling:** NVBench stores decimals (`0.859` → `85.9%`); normalized `v * 100.0 if v <= 1.5 else v`.
+9. **`run_ncu_m3a.sh` silent exit:** Pass `--profile` only to the NVBench binary, not `ncu`.
+10. **M3B `prefill.cuh` scalar-chunk catch:** Replaced uniform `*kv_chunk_size_ptr` with `UnifiedTcSliceDevice` (`unified_tc_inner.cuh`) so true 2D Merge-Path runs on Tensor Cores.
+11. **`kv_decode_36layer_bench.cu` OOM on `LBv2_Twilight B=64`:** Average `per_layer` underestimated `L0..L15` (12.8× cross-layer drift) and shared banks lacked max-page sizing. Fixed by allocating `Q/O/meta` first, checking `cudaMemGetInfo`, and sizing each bank to `max_{l % banks == b} geoms[l].total_pages`.
+12. **`setup.py` `torch 2.14` C++20 error:** Changed `-std=c++17` → `-std=c++20` for both `cxx` and `nvcc`.
+13. **`setup.py` `prefill.cuh(2176)` `half2 * half2` error:** Added `-U__CUDA_NO_HALF2_OPERATORS__` and `-U__CUDA_NO_BFLOAT162_OPERATORS__` to `nvcc` flags (PyTorch injects `-D__CUDA_NO_HALF2_OPERATORS__`).
+14. **`uv` virtualenv missing `.venv/bin/pip`:** Installed with `uv pip install -e . --no-build-isolation --python .venv/bin/python`.
+15. **`python/kv_sched/init.py` typo:** Renamed to `python/kv_sched/__init__.py` (fixed namespace package `AttributeError`).
+16. **`tests/test_kv_sched.py` SDPA shape mismatch:** Fixed `q[r:r+1].transpose(1, 2)` → `q[r:r+1].unsqueeze(2)` / `.squeeze(2)`.
+17. **`MergePathDecodeWrapper.plan()` self-copy / non-head-slot CUDA Graph:** Added `_copy_if_needed()` checking `data_ptr()` so aliased GPU buffers skip self-copy while CPU pinned tensors still update bound GPU buffers.
+18. **`live_qwen3_engine.py` `--mode bench` page overflow (`1208` vs `1223`):** Reserved `req_max_pages` for `warmup + new_toks` instead of `new_toks` only.
+19. **`live_qwen3_engine.py` `--long-len 32768` OOM #1 (`608 MiB` SwiGLU MLP):** Chunked `layer.mlp` over `chunk_size=1024`.
+20. **`live_qwen3_engine.py` `--long-len 32768` OOM #2 (`512 MiB` FP32 `q_norm`):** Converted `prefill_prompts_sdpa` to **true chunked prefill** (`q_proj`, `q_norm`, `k_norm`, `RoPE`, `SDPA` with `enable_gqa=True`, `o_proj`, `mlp` all per 1024-token chunk) → `~120 MiB` peak activation memory.
+21. **`live_qwen3_engine.py` `--long-len 32768` OOM #3 (`17.5 GiB` double-buffered KV):** Staged `pk_long`/`pv_long` (`4.5 GiB`) to CPU and called `torch.cuda.empty_cache()` before allocating `k_pages`/`v_pages` (`5.0 GiB`) → `12.72 GiB` peak VRAM.
+22. **`SparseEngine` compatibility (`~/Experiment/SparseEngine`):** `flashinfer 0.7.6` satisfies `support.py` (`>=0.6.18.post1,<0.8`), and `SparseEngine`'s `head_slots` uses the exact same Virtual-MQA pattern as our Group-Varlen abstraction, **but** `SparseEngine`'s `pyproject.toml` hard-requires `sglang-kernel==0.4.5` (pinned to `torch==2.11.0` ABI). Do **not** install into `/home/ojayer/cuda_work/.venv`; use a separate venv if running full `SparseEngine`.
+
+---
+
+## 8. C++ Build & Analysis Commands
 
 ```bash
-# Configure / reconfigure after adding targets to CMakeLists.txt, then build all
+# Build all CMake targets
 cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=120
 cmake --build build -j
 
-# Phase 2 verification & synthetic benchmarks
-./build/kv_verify
-./build/sched_verify
-./build/kv_decode_bench -a Bc=16 --csv results/kv_decode_tier1_g1.csv
-sudo NCU_BIN="$(which ncu)" bash scripts/run_ncu_m22.sh
-python3 scripts/parse_ncu_m22.py
-./build/kv_decode_tier2_bench --csv results/kv_decode_tier2_g1.csv
+# M3B verification, NVBench sweep, plot & NCU
+./build/kv_m3b_prefill_probe
+./build/kv_m3b_tc_verify
+./build/kv_decode_gqa_tc_bench --csv results/kv_decode_m3b_tc_gqa.csv
+.venv/bin/python scripts/visualize_m3b_tc.py
+sudo NCU_BIN="$(which ncu)" bash scripts/run_ncu_m3b.sh
+python3 scripts/parse_ncu_m3b.py
 
-# Exp 2 real-trace benchmarks & Python FlashInfer .plan() measurement
-./build/kv_decode_real_bench --csv results/kv_decode_real_traces_g1.csv
-.venv/bin/python scripts/visualize_real_bench.py
-./build/kv_decode_longbench_bench --csv results/kv_decode_longbench_g1.csv
-.venv/bin/python scripts/visualize_longbench_bench.py
-.venv/bin/python scripts/bench_flashinfer_python_plan.py
-
-# Milestone 3A GQA SIMT sweep, NCU pass, Q_FP32 & Snap ablations
-./build/kv_decode_gqa_simt_bench --csv results/kv_decode_m3a_simt_gqa.csv
-.venv/bin/python scripts/visualize_m3a_simt.py
-sudo NCU_BIN="$(which ncu)" bash scripts/run_ncu_m3a.sh
-python3 scripts/parse_ncu_m3a.py
-./build/kv_m3a_qfp32_check
-./build/kv_m3a_snap_check
-
-# Real trace extraction (requires cached HF files in .hf_cache)
-HF_HUB_OFFLINE=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
-  HF_HOME=/home/ojayer/cuda_work/.hf_cache \
-  .venv/bin/python scripts/extract_longbench_traces.py
+# Plan A: 36-layer Qwen3-4B non-attention + attention+plan replay + TPOT/tok/s plot
+HF_HUB_OFFLINE=1 HF_HOME=/home/ojayer/cuda_work/.hf_cache \
+  .venv/bin/python scripts/bench_qwen3_4b_non_attn.py
+./build/kv_decode_36layer_bench
+.venv/bin/python scripts/visualize_e2e_qwen3_4b.py
 ```
 
 ---
 
-## 6. Verified Literature & Codebase Audits
-
-1. **FlashInfer `0.7.6` (`scheduler.cuh`, `decode.cuh`, `prefill.cuh`, `cascade.cuh`, `heap.h`):**
-   * `DecodePlanImpl` (`scheduler.cuh:438`) calls `PartitionPagedKVCacheBinarySearchMinNumPagePerBatch`. When `batch_size * H_kv > max_grid_size` (`72` on 36-SM RTX 5060 Ti at `g=1`), `new_batch_size == batch_size` and **`split_kv = false`** — verified directly from upstream `scheduler.cuh` source.
-   * **`decode.cuh:784–798` (verified verbatim):** `vec_size=8, bdx=16, bdy=GROUP_SIZE, num_threads=128, bdz=128/(16*g)` (`g=1→8, g=4→2, g=8→1`), `tile_size_per_bdx = (g==1 ? 4 : 1)`. `q_vec` is always `vec_t<float, 8>` (FP32 in registers). Runtime occupancy (`cudaOccupancyMaxActiveBlocksPerMultiprocessor * 36`): **`g=1 → 72`**, **`g=4 → 324`** (`InKern: 320 = 40×8`), **`g=8 → 288`**.
-   * `decode.cuh:766` & `prefill.cuh:5209` write `DTypeO* tmp_v` (**`260 B`/QO head** = FP16 `D=128` + FP32 `lse`, `32.5×` over 8 B FP64 SpMV, scaling as **`g × 260 B`** under GQA). `MinHeap` (`heap.h`) is SM90-only.
-   * **`prefill.cuh:4345–5440` (verified verbatim for M3B):** Unmodified `BatchPrefillWithPagedKVCacheDevice` computes `chunk_start / chunk_end` strictly from a **single scalar `*kv_chunk_size_ptr`** (`prefill.cuh:4381–4386`). `o_ptr_base = o + (o_indptr[request_idx] + kv_tile_idx) * o_stride_n + ...`; `block_valid_mask[bx]` cleanly skips padded CTAs (CUDAGraph-safe); `VariableLengthMergeStates` merges `[merge_indptr[r]..merge_indptr[r+1])` (for decode, `o_indptr == merge_indptr`).
-   * `UnifiedSimtSliceDevice` faithfully extracts `decode.cuh:445-620` (confirmed via `ncu`: identical `37,888 B` SMEM and `99.5%–99.98%` warp eff). `Sort_LPT` and `Warp_per_Row` use a warp-local `kTile=4` register loop (no `cp.async`/SMEM) because 4 independent warps cannot execute CTA-wide `block.sync()`.
-   * `MergePathBoundaryFixupKernel` vs. `InKernelMergePathDecodeKernel` boundary math verified free of off-by-one bugs (`d1 == w_end` edge case writes directly to `O`, next CTA skips `r`, fixup sees `c_first == c_last`).
-2. **SparseEngine (`arXiv:2609.39068v2` PDF + local `~/Experiment/SparseEngine/src`):**
-   * Verified via `grep`: **zero** occurrences of `merge_path`, `mergepath`, or `sort_lpt` in `SparseEngine/src`.
-   * Decode attention (`operators/decode_attention.py`, `operators/flashinfer_decode_state.py`, `kernels/triton/paged_flash_decoding.py`) delegates exclusively to stock `flashinfer.BatchDecodeWithPagedKVCacheWrapper` or Triton `fixed_grid_flash_decode_stage2`.
-   * Table 14 (p. 27): On uniform 128K SnapKV (`B=16`), SparseEngine beats Tangram overall (`10.0 vs. 15.0 ms/step`) via `Other Compute` (`3.83 vs. 9.24 ms`), while **`Attention` is virtually tied (`5.02 vs. 5.13 ms`, ~50% of step)**.
-   * Appendix C.1 (p. 21): Even on 80 GB H100s, SparseEngine middle-truncated LongBench-v2 at **`130,944` tokens**.
-3. **Dataset Usage Across Literature:**
-   * **FlashInfer:** `ShareGPT_V3_unfiltered_cleaned_split.json` + synthetic `Variable` (`512–2048`) + `32K` prefix.
-   * **Ada-KV / Twilight:** LongBench v1 (mean `6,711` tokens) + RULER (`Twilight` on 32k/128k).
-   * **Tangram:** Multi-turn (`SCBench`, `LoCoMo`, `Realtalk`), calibrating offline on 50 pilot samples (`α=2`).
-   * **SparseEngine:** LongBench v1 + LongBench v2 (`130,944` cap) + agent replays.
-4. **Methodology Caveats to State Honestly in the Paper:**
-   * **`Tangram_AOT` at `B >= 16` (`g=1`):** Under `N_CTA = 72`, `72 / R < 1` forces `static_splits_per_row[r] = 1`, collapsing Tangram to unsplit `CTA_per_Row`. Adding `B = 4, 8` enabled genuine static splitting (`52–128` split slots). In `kv_decode_real_bench.cu`, Tangram accidentally received *oracle* head ratios from the evaluated layer (`layer_pool[0]`); **`kv_decode_longbench_bench.cu` and `kv_decode_gqa_simt_bench.cu` fixed this** via honest offline Layer-0 pilot-half calibration (`ComputeOfflineHeadRatios`).
-   * **Wave-cap vs. SM-cap (`kv_decode_tier2_bench.cu`):** `bench_sm_cap_sweep` sets `max_persistent_ctas = 36 vs. 72` (1 vs. 2 CTAs/SM), while **all 36 physical SMs and full 448 GB/s DRAM remain active**. Report accurately as a **persistent wave/partition-cap sweep**, not an 18-SM hardware partition.
-   * **`InKern` vs. `Dev` gap at `B = 256`:** `Dev_MergePath` launches `~2,192` short-lived task CTAs (plus a `~6–7 µs` planner kernel), whereas `InKern_MergePath` launches **`72` persistent CTAs** looping over rows—so `InKern`'s `14–85 µs` edge over `Dev` combines zero sync **plus** persistent multi-row fusion.
-   * **Random FP16 `Q, K, V` values:** Standard kernel benchmarking practice (attention kernel latency depends only on shapes, page table, and `seq_lens`, not FP16 values). Real traces supply real `seq_lens` (not end-to-end model `tok/s` yet).
-
----
-
-## 7. Real Trace Statistics Extracted (`traces/`)
-
-| Trace File | Source / Model | Rows / Scope | Min | p50 | p95 | Max | Mean | CV |
-|---|---|---|---:|---:|---:|---:|---:|---:|
-| `sharegpt_qwen3.trace` | `ShareGPT_V3` random sample | `256` reqs | 68 | 1,637 | 2,322 | 4,325 | 1,446.1 | 0.51 |
-| `sharegpt_full_stratified256.trace` | Full `ShareGPT_V3` (`n=92,219 >=64` of `93,503`) | `256` stratified | 74 | 1,710 | 2,411 | 4,614 | 1,477.4 | 0.53 |
-| `adakv_qwen3_4b.trace` | `Qwen3-4B` (`<=4K`, 25% keep, 36L) | `L12` (`64×8`) | 74 | 562 | 1,912 | 2,863 | 734.5 | 0.69 |
-| `twilight_g1_qwen3_4b.trace` | `Qwen3-4B` (`<=4K`, top-`p=0.90`, `g=1`) | `L06` (`64×8`) | 16 | 101 | 894 | 1,739 | 232.5 | 1.38 |
-| `twilight_g4_qwen3_4b.trace` | `Qwen3-4B` (`<=4K`, top-`p=0.90`, `g=4` union) | `L06` (`64×8`) | 16 | 398 | 1,576 | 2,586 | 530.2 | 0.94 |
-| `longbench_v2_all503_131k.trace` | All `503` `LongBench-v2` (capped `130,944`) | `503` reqs | 10,154 | 99,527 | 130,944 | 130,944 | 86,686.6 | — |
-| `longbench_v2_req_qwen3.trace` | All `74` untruncated `LongBench-v2 <=24K` | `74` reqs | 10,154 | 17,830 | 24,195 | 24,576 | 17,842.4 | — |
-| `longbench_v2_adakv_qwen3_4b.trace` | `Qwen3-4B` (`74` untruncated `<=24K`, 25% keep) | `L12` (`74×8`) | 974 | 4,459 | 8,269 | 9,465 | 4,460.6 | — |
-| `longbench_v2_twilight_g1_qwen3_4b.trace` | `Qwen3-4B` (`74` untruncated `<=24K`, `g=1`) | `L06` (`74×8`) | 19 | 279 | 2,916 | 4,883 | 645.4 | **257× span** |
-| `longbench_v2_twilight_g4_qwen3_4b.trace` | `Qwen3-4B` (`74` untruncated `<=24K`, `g=4` union) | `L06` (`74×8`) | 30 | 637 | 3,878 | 5,593 | 1,157.2 | **186× span** |
-
-* **Key empirical findings from `Qwen3-4B` traces:**
-  * **Full `ShareGPT_V3` (`n=93,503`):** `>=4096`: `0.28%`, `>=8192`: `0.06%`, `>=16384`: `0.02%` (moderate chat skew, peak near ~2K from 2023 context limits).
-  * **Full `LongBench-v2` (`n=503`):** `min=9,999`, `p50=99,446`, `p90=515,035`, `max=4,163,734` (`28` `<=16K`, `78` `<=24K`, `116` `<=32K`).
-  * **GQA union coarsening (`Twilight`):** `g=4` inflates active tokens **`1.79×–2.52×`** over `g=1` (`L18` 4K: `349.4 vs. 138.8`; `L06` 24K: `1157.2 vs. 645.4`)—directly confirming Twilight Appendix F on real `Qwen3-4B` weights.
-  * **Cross-layer drift (`Twilight`):** `L06` mean is `645.4` (`g=1`) vs. `L18` mean `50.6` (**`12.8×`** shift across layers!).
-
----
-
-## 8. Key Results Summary
-
-### Phase 1 (FP64 SpMV + CG, RTX 5060 Ti 448 GB/s Peak)
-* `ELL` hit `93.7%` DRAM peak (`1.105×` vs. cuSPARSE) on `parabolic_fem`, OOM'd on `webbase-1M` (`~52.5 GiB`).
-* `SELL_C_Sigma` (`C=32, σ=4096`) hit `112.77 GFLOP/s` (`1.866×` vs. cuSPARSE) on `rma10` and `93.8%` DRAM peak on `thermal2`, collapsed to `2–4%` on hub rows (`webbase-1M`), resolved by `Merge_CSR` (`29.71 GFLOP/s`).
-* Wrong-format CG penalty: **`2.2×–3.6×`** slowdowns.
-
-### Phase 2 Synthetic (`kv_decode_tier1_g1.csv`, `kv_decode_tier2_g1.csv`, `ncu_m22_summary.csv`)
-* **Peak efficiency:** `InKern_MergePath` reached **`420.89 GB/s` (`93.94%`)** in NVBench and **`96.01%` DRAM peak** in `ncu` (`SM_Imbal_MaxAvg = 1.003`, `MergeStates` traffic `0.02%–0.06%`).
-* **FlashInfer 36-SM split cliff:** `split_kv = 0` for all `B >= 16` (`128 > 72`), causing `SM_Imbal_MaxAvg = 3.802` (`21.16×` max/min, `76.4%` DRAM peak) on `Extreme_Outlier B=16`. `InKern_MergePath` ran **`1.29×–1.33×` faster** on `Extreme_Outlier`, **`1.23×` faster** on `Twilight_Dynamic (B=16, Dynamic)`, and **`1.37×–1.48×` faster** at `Bc = 4 / 1`.
-* **CPU planning vs. GPU:** At `B = 256` Group Varlen, C++ `Host_MergePath` spent `~82–90 µs` planning + `~13–14 µs` D2H/H2D (`CUDAGraph_OK=0`) vs. `Dev_MergePath`'s **`6.24–7.62 µs`** GPU planner (`CUDAGraph_OK=1`).
-* **H2 SpMV transfer vs. breakdown:** `Sort_LPT` collapsed to **`6.4%` DRAM peak (`5.0 ms` vs. `0.36 ms`)** on `Extreme_Outlier`; `Paged_ELL` suffered **`4.14×–51.36×` metadata bloat** with zero speedup; `FixedGrid_SplitK` matched on outliers but lost on `Uniform` / `Zipf` due to dead CTAs.
-* **H1a snapping at `g=1`:** `Host_MergePath_Snap` trimmed split slots but yielded `<1–6 µs` gains (merge traffic only `20–73 KB`).
-* *(Note on `ncu` on `sm_120`: `dram__bytes_read/write.sum` reported 0; `dram__bytes.sum` captured exact totals. `MergeStates` had `50%` warp eff from `kBdx=16` half-warp launches.)*
-
-### Exp 2 Real Traces (`kv_decode_real_traces_g1.csv` — 168/168 PASS, `MaxErr <= 2.1e-4`)
-* **`AdaKV_Real` (`<=4K`):** `InKern_MergePath` fastest at `B = 4, 16, 64` (**`1.22×`**, **`1.16×`**, **`1.02×`** vs. `FlashInfer_Cxx Dynamic`).
-* **`Twilight_Real` (`<=4K`):** `InKern_MergePath` **`1.37×` faster** (`51.9 vs. 71.3 µs`) and `Dev_MergePath` **`1.29×` faster** (`55.4 µs`) at `B = 16` (`66.8%` vs. `48.7%` BW). At tiny `B = 4` (`8,565` tokens), `Tangram_AOT` (`20.6 µs`) edged `InKern` (`24.7 µs`, `~4 µs` fixup overhead).
-* **`ShareGPT_Real` (`93.5K` stratified):** `InKern_MergePath` #1 at every `B` (`B=4`: `1.18×`, `B=16`: `1.08×`, `B=64`: `1.04×`, `B=256`: `93.4%` BW).
-
-### Exp 2 LongBench-v2 (`kv_decode_longbench_g1.csv` — 322 run + 28 skipped, `MaxErr <= 1.21e-4`) & Python `.plan()`
-* **`InKern_MergePath` beat *both* C++ `FlashInfer_Cxx` Dynamic and honestly-calibrated `Tangram_AOT` on 22/23 points** (sole exception: tiny `LBv2_Twilight B=4`: `38.9 vs. 35.7 µs`):
-  * **`LBv2_AdaKV (B=4)`:** `InKern` `216.6 µs` (`86.0%` BW) vs. `Tangram` `251.9 µs` (`73.9%`, **`1.163×`**) and `FlashInfer` `222.2 µs` (`1.026×`).
-  * **`LBv2_Twilight (B=16)`:** `InKern` `119.8 µs` (`79.1%` BW) vs. `Tangram` `138.9 µs` (`68.3%`, **`1.159×`**) and C++ `FlashInfer` `146.8 µs` (`64.6%`, **`1.225×`**).
-  * **`LBv2_All503_131K (B=16)`:** `InKern` hit **`425.7 GB/s` (`95.02%` of peak)** (`B=32, 64` skipped: `B=64` requires `~21.2 GiB > 15.48 GiB`).
-  * **`Sort_LPT`:** Collapsed to **`0.06×–0.54×` (`2×–16×` slower)** at `B=4, 8, 16`.
-* **Honest Tangram Takeaway:** At `g=1` on 36 SMs, Tangram's static AOT idea IS solid on balanced/large-$B$ regimes (within `1–4%` of `InKern`, `86–94%` BW) and beats CPU-planned FlashInfer on `LBv2_Twilight`. `InKern_MergePath` matches/beats Tangram **with zero offline calibration and zero pilot tuning**, while pulling `1.16×–1.30×` ahead on skew/mismatch.
-* **Stock Python `flashinfer.plan()` (`bench_flashinfer_python_plan.py`):**
-  * `g=1 (SIMT)`: `plan_only = 42.2–48.0 µs/layer` (`1.52–1.73 ms/36L`), **`D2H+plan = 50.1–57.9 µs/layer` (`1.80–2.08 ms/36L`)**
-  * `g=4 (TC)`: `plan_only = 43.6–54.5 µs/layer` (`1.57–1.96 ms/36L`), **`D2H+plan = 51.2–67.5 µs/layer` (`1.84–2.43 ms/36L`)**
-  * *(Bridges our pure C++ `~8 µs/layer` timing directly to Tangram Table 1's `15–20%` Python serving-stack cost!)*
-
-### Milestone 3A — SIMT GQA Diagnostic (`decode.cuh`, `g ∈ {1, 4, 8}` — Complete!)
-1. **Scheduler sweep (`kv_decode_m3a_simt_gqa.csv`, 270/270 PASS, `MaxErr <= 2.20e-4`, `m3a_simt_gqa_summary.png`):**
-   * **`Extreme_Outlier (B = 64)` — FlashInfer & Tangram collapse, `InKern_MergePath` stays flat:**
-     * `g = 1` (`MaxGrid=72`): `FlashInfer 530.3 µs` | `Tangram 531.6 µs` | **`InKern 427.2 µs (1.24×)`**
-     * `g = 4` (`MaxGrid=324`): `FlashInfer 1,423.1 µs (26.4% BW)` | `Tangram 1,411.3 µs` | **`InKern 440.8 µs (85.2% BW, 3.23×)`**
-     * `g = 8` (`MaxGrid=288`): `FlashInfer 2,195.4 µs (17.2% BW)` | `Tangram 2,227.2 µs` | **`InKern 438.5 µs (86.2% BW, 5.01×)`**
-   * **Real `Qwen3-4B` traces (`B = 64, g = 8`):** `InKern` vs. `FlashInfer`/`Tangram`: `AdaKV_Real` `508.6 vs. 564.2/564.9 µs` (**`1.11×`**), `Twilight_Real` `378.2 vs. 441.3/442.2 µs` (**`1.17×`**), `LBv2_Twilight` `779.8 vs. 885.3/894.1 µs` (**`1.14×–1.15×`**).
-   * **Static Tangram splitting failure (`B = 16, g = 8`):** `Extreme_Outlier`: `Tangram 1,045.1 µs` vs. **`InKern 366.1 µs (2.85×)`**; `AdaKV_Real`: `Tangram 161.3 µs` vs. **`InKern 89.7 µs (1.80×)`**; `LBv2_Twilight`: `Tangram 251.1 µs` vs. **`InKern 206.8 µs (1.21×)`**.
-   * **`Sort_LPT`:** Collapses to `0.6%–10.3%` BW (`46–48 ms` on `Extreme_Outlier g=8`).
-   * **Honest caveat:** These `3.23×–5.01×` wins are on **SIMT `decode.cuh`**, whereas production FlashInfer uses **Tensor-Core `prefill.cuh`** at `g ≥ 4` (tested next in M3B).
-2. **`ncu` Hardware Diagnostic (`ncu_m3a_summary.csv` + `smsp__issue_active`, `B = 64`):**
-   * **Zero register spills** (`SpillLD=0, SpillST=0`) across `g = 1, 4, 8` (`61–72` regs/thread).
-   * **`Uniform_2048` (`InKern`):** `g=1`: `DRAM 96.1–96.4%`, `issue_active 8.5–8.6%`, `MThrot 0.03`, `SFU 1.3%` → `g=4`: `DRAM 91.9–93.7%`, `issue_active 30.1–30.2%`, `MThrot 0.11`, `SFU 5.0%` → `g=8`: `DRAM 95.5–95.6%`, `issue_active 53.3–53.5%`, `MThrot 0.28–0.29`, `SFU 8.7%`. **Refines H3a:** even at `g=8`, RTX 5060 Ti (`448 GB/s`) stays ~95% DRAM-bound when all 36 SMs are fed (higher-BW H100s cross into issue/compute saturation).
-   * **`Extreme_Outlier`:** `FlashInfer` drops `DRAM 68.4–78.3% → 25.7–26.3% → 18.3–18.4%` (`Imbal 2.77–3.37 → 3.77 → 3.96`, `Occ 12.3–13.2% → 19.3% → 16.4%`); `InKern` holds **`92.3%–94.4%` DRAM** (`Imbal 1.02–1.06`, `Occ 16.7% → 51.0% → 66.0%`).
-   * **Exact `MergePathBoundaryFixupKernel` `dram__bytes.sum`:**
-     * `Uniform_2048`: `50.7 KB (0.009%) → 554.5 KB (0.103%) → 1.08 MB (0.200%)` (**`21.3×`**; ~half of theoretical `2.08 MB` stays warm in 32 MiB L2).
-     * `Extreme_Outlier`: `36.7 KB (0.022%) → 402.4 KB (0.238%) → 695.8 KB (0.411%)` (**`19.0×`**).
-3. **`Q_FP32` Ablation (`kv_m3a_qfp32_check`, `Uniform_2048 B = 64`, `diff = 0.000000`):**
-   * `g = 1`: `72 regs / 2 blk/SM / 1326.8 µs` vs. `63 regs / 2 blk/SM / 1329.0 µs` (SMEM-limited).
-   * `g = 4`: `64 regs / 8 blk/SM / 1317.6 µs` vs. `56 regs / 9 blk/SM / 1318.6 µs` (DRAM-bound).
-   * **`g = 8`:** `64 regs / 8 blk/SM / 1330.3 µs` vs. **`71 regs / 7 blk/SM / 1414.3 µs` (`+6.3%` slower!)** — inner-loop `__half2float` hoisting pushed `numRegs` past Blackwell's 64-reg cliff. Validates FlashInfer's `Q_FP32 = true`.
-4. **`Host_MP_Blind` vs. `Host_MP_Snap` (`kv_m3a_snap_check`, `B = 64`):**
-   * **`Uniform_2048`:** Blind over-splitting penalty grows **`~6×`**: **`-8.1 µs` (`g=1`, `65 KB`) → `-23.7 µs` (`g=4`, `1,040 KB`) → `-47.6 µs` (`g=8`, `2,080 KB`)**, fully recovered by `Snap(128, 64)` (`slots=0`, skips merge kernel). `Snap(64, 32)` leaves `256` slots (`1,040 KB`) and recovers only `3.9 µs` at `g=8`.
-   * **`Extreme_Outlier`:** `Snap(16, 8)` cuts **`~29–30%` merge slots/bytes** (`748→520 KB` at `g=4`, `1,333→943 KB` at `g=8`, `-2 µs`); harder snapping slightly hurts `g=4` (`+8.8 µs`).
-
----
-
-## 9. Problems Faced & Exact Solutions (Debugging Log)
-
-1. **`HF_HOME` permission denied (`/run/media/ojayer/...`):** Overrode with `HF_HOME=/home/ojayer/cuda_work/.hf_cache HF_HUB_OFFLINE=1`.
-2. **`device_map="cuda"` required `accelerate` + `torch_dtype` deprecated:** Replaced with `dtype=torch.bfloat16` and `.to("cuda")`.
-3. **`extract_longbench_traces.py` OOM #1 (`1.16 GiB` in `lm_head`):** `Qwen3ForCausalLM.forward` projected vocab logits for all chunk tokens (`4096 × 151,936`). Fixed by calling `model.model(...)` + `model.lm_head(last_hidden_state[:, -1:, :])` on only 1 token (`~300 KB`).
-4. **`DynamicCache(offloading=True)` crashed VS Code (`14 GiB` system RAM):** CPU offload (`~4.4 GiB`) + weight load (`~8 GiB`) + VS Code (`~4 GiB`) triggered Linux OOM killer. Fixed by keeping `offloading=False`, adding `gc.collect()`, `chunk_size=1024`, and capping untruncated prompts at `<= 24,576` tokens (`74` prompts).
-5. **`extract_longbench_traces.py` OOM #2 (`~3 GiB` dense causal mask fallback):** Registering custom `attn_implementation="longbench_capture"` stopped `create_causal_mask` from recognizing SDPA, forcing naive math attention. Fixed by keeping `attn_implementation="sdpa"`, wrapping `ALL_ATTENTION_FUNCTIONS["sdpa"]`, and broadcasting `Q` instead of calling `repeat_kv(key)`.
-6. **`extract_longbench_traces.py` OOM #3 (`14.21 GiB` cross-prompt Python reference leak):** Pinpointed via `scripts/debug_vram.py` (showed clean `11.23 GiB` peak). Line `_ = model.model(..., cache=past_kv)` never deleted `_`, so `_.cache` held the **entire previous prompt's ~3 GiB KV cache** while allocating the next prompt's KV cache. Fixed with `dec_out = ...; del dec_out` → peak dropped to **`11.41 GiB`** across all 74 prompts.
-7. **`Qwen3-4B` prompt formatting & `transformers 5.27` deprecation:** Inspected `Qwen3Model.forward` directly (`cache=` replaces `past_key_values=`, `DynamicCache(config=model.config)`, `max_position_embeddings=40960` native). Formatted `LongBench-v2` with `choice_A..D` + `apply_chat_template(..., add_generation_prompt=True, enable_thinking=False)` matching SparseEngine C.1.
-8. **`visualize_real_bench.py` `BWUtil` scaling bug:** NVBench CSV stores `BWUtil` as decimal (`0.859` instead of `85.9%`). Fixed parser (`v * 100.0 if v <= 1.5 else v`) and raised `ylim(0, 1.68)`.
-9. **`visualize_longbench_bench.py` empty ticks:** `LBv2_All503_131K` writes skipped `B=32,64` rows as `NaN` in CSV; filter `.notna()` if hiding empty ticks, or label `OOM (>16 GB)`.
-10. **`run_ncu_m3a.sh` silent exit:** `--profile` was passed to `ncu` instead of only to the NVBench binary; fixed using `run_ncu_m22.sh` pattern (`--kernel-name regex:... --print-units=base --csv --log-file`).
-11. **CMake target reconfigure:** Adding new targets to `CMakeLists.txt` requires `cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=120` before `cmake --build build --target <name>`.
-12. **Known minor M3A script quirks:** `scripts/parse_ncu_m3a.py` checks `"MergePath"`, mislabeling `InKernelMergePathDecodeKernel` as `Fixup` (true Workers have grids `72/320/288`; Fixups have `512/2048/4096`). `kv_decode_gqa_simt_bench.cu` omitted `CountInKernelBoundarySlots` (prints `Split Slots=0` for `InKern`; actual Fixup bytes verified via `ncu`).
-13. **M3B planning catch:** An early unrun M3B draft used uniform `kv_chunk_size` (because unmodified `prefill.cuh` reads one scalar `*kv_chunk_size_ptr`) and omitted `Dynamic` mode; **M3B will instead be built step-by-step** with a thin `(chunk_start, chunk_end)` wrapper over `prefill.cuh:4381–4386` so **TRUE 2D Merge-Path** runs on Tensor Cores.
-
----
-
-## 10. Immediate Next Steps (Milestone 3B — Step by Step!)
-
-1. **M3B Step 1 (Start Here — `src/kv_m3b_prefill_probe.cu` has NOT been created or run yet):**
-   * Create & run `src/kv_m3b_prefill_probe.cu` (~110 lines) probing unmodified FlashInfer `PrefillPlan` + `prefill.cuh` (`CTA_TILE_Q = 16`) across `g ∈ {1, 4, 8}`, `B ∈ {4, 16, 64}` (`Uniform_2048`, `Extreme_Outlier`) — check `split_kv`, `padded_batch_size`, `chunk_size`, `slots`, and raw TC16 vs. SIMT speed.
-2. **M3B Step 2:**
-   * Build a minimal `(chunk_start, chunk_end)` wrapper around `BatchPrefillWithPagedKVCacheDevice` (`prefill.cuh:4381–4386`) keeping the Tensor-Core MMA/`cp.async`/softmax inner loop **100% invariant** so **TRUE 2D Merge-Path** (`Host_MergePath`, `Host_MergePath_Snap`, `Dev_MergePath`) runs on Tensor Cores, and verify numerical parity (`MaxErr < 3e-3f`).
-3. **M3B Step 3:**
-   * Run the fair **`Steady` + `Dynamic`** M3B sweep across synthetic + real `Qwen3-4B` `g=4` traces (`traces/twilight_g4_qwen3_4b.trace`, `traces/longbench_v2_twilight_g4_qwen3_4b.trace`, `traces/adakv_qwen3_4b.trace`), comparing `FlashInfer_Prefill`, `Tangram_AOT_TC`, `Sort_LPT_TC`, `Host_MP_TC` (blind & snapped), `Dev_MP_TC`, and best SIMT (`InKern_MergePath`).
-4. **Milestone 4 — Paper Draft & Optional Real-Model E2E Plugin:**
-   * Compile the SpMV-to-PagedAttention transfer matrix, SIMT & Tensor-Core scheduler selection guide, and full manuscript (remembering to label Panel 6 batch sizes explicitly and report wave-cap sweep accurately).
-   * Optional capstone: wrap `InKern_MergePath` / `Dev_MergePath` TC16 into a pip-installable PyTorch CUDA extension (or `SparseEngine` `DecodeAttentionProvider`) and benchmark end-to-end `Qwen/Qwen3-4B` decode `tok/s` on RTX 5060 Ti.
-
----
-
-## 11. Full Context Addendum (For Fresh AI Sessions)
-
-### Working Rules & Explanation Style
-* **Step-by-step engineering:** Build, run, and verify **one small piece at a time** (do not generate huge multi-feature CUDA files in one shot).
-* **Reusable scripts:** Put all reusable Python analysis/plotting code in `scripts/`, never throwaway inline terminal heredocs.
-* **Supervisor-friendly explanations:** When explaining concepts/results, start from plain first principles (no unexplained CUDA/FlashInfer jargon). Use clear analogies and state honest limits/caveats.
-* **Git branch history:** `kv_decode` → `exp2-real-traces-longbench` → `m3a-gqa-simt-complete`.
-
-### Phase 1 & Phase 2 Reference Details (Preserved From Earlier Log)
-* **Phase 1 Kernels (`include/kernels/`):** `CSR_Scalar`, `CSR_Vector`, `ELL` (`cudaMemGetInfo` 256 MiB OOM guard, `webbase-1M` ~52.5 GiB skipped), `SELL_C_Sigma` (`C=32, σ=4096`), `Merge_CSR` (`merge_csr_kernel<128,8>` + `cub::BlockScan` + fixup `<0.4%` DRAM). Verified vs. `cuSPARSE CSR_ALG2` & `CpuRef` (`3.1e-16` to `1.23e-15` bwd err).
-* **Phase 1 10 SuiteSparse Matrices:** SPD (`Williams/cant`, `Williams/consph`, `Botonakis/FEM_3D_thermal2`, `Wissgott/parabolic_fem`, `Schmid/thermal2`) + Non-SPD (`Bova/rma10`, `Hamm/scircuit`, `SNAP/web-Google`, `Williams/webbase-1M`, `Gupta/gupta2`). Run: `./build/cusparse_bench --csv results/all_spmv.csv`, `./build/cg_bench --csv results/cg_results.csv`, `python3 scripts/summarize_results.py`.
-* **Phase 2 Custom Symbols (`include/decode/schedulers.cuh` & `unified_simt_inner.cuh`):**
-  * Tier 1: `UnifiedSimtTaskKernel` (`Tangram_AOT`, `Host_MergePath`, `Host_MergePath_Snap`), `OnDeviceMergePathPlanKernel` + `UnifiedSimtTaskClampedKernel` (`Dev_MergePath`), `InKernelMergePathDecodeKernel` + `MergePathBoundaryFixupKernel` (`InKern_MergePath`), `SortLptWarpDecodeKernel` (`Sort_LPT`, `C=4` warps/CTA, `kTile=4`, global `atomicAdd`).
-  * Tier 2: `CtaPerRowDecodeKernel`, `WarpPerRowDecodeKernel`, `PagedEllDecodeKernel` (`4.14×–51.36×` metadata bloat), `FixedGridSplitKDecodeKernel` (`MAX_KV_SPLITS=8`) + `FixedGridMergeKernel`.
-  * **Note on Tangram calibration across files:** `kv_decode_real_bench.cu` still computes `Tangram_AOT` head ratios from the test layer (`layer_pool[0]`); `kv_decode_longbench_bench.cu` and `kv_decode_gqa_simt_bench.cu` use honest held-out Layer-0 pilot calibration (`ComputeOfflineHeadRatios`).
+## 9. Next Steps (Milestone 4)
+1. **Paper draft / synthesis:** Compile the SpMV → PagedAttention Transfer Matrix, SIMT & TC16 Scheduler Selection Guide, and manuscript using the verified CSVs & figures.
+2. **Optional `SparseEngine` integration run:** Create an isolated `~/Experiment/SparseEngine/.venv` (`torch==2.11.0`, `flashinfer<0.7`, `sglang-kernel==0.4.5`), install `kv_sched` into that venv, and swap in `kv_sched.MergePathDecodeWrapper` inside `operators/flashinfer_decode_state.py`.
+3. **Optional `kv_sched` extensions:** Support `return_lse=True` (for H2O probability scoring), `head_dim = 256`, and `InKern_MergePath` SIMT backend exposure inside `kv_sched`.

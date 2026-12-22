@@ -270,3 +270,12 @@ target_compile_options(kv_decode_gqa_tc_bench PRIVATE
   $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
   $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
 )
+
+# 14) Plan A Step A2: 36-layer Qwen3-4B (g=4) dynamic attention + CUDAGraph replay
+add_executable(kv_decode_36layer_bench src/kv_decode_36layer_bench.cu)
+target_include_directories(kv_decode_36layer_bench PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+target_link_libraries(kv_decode_36layer_bench PRIVATE CUDA::cudart flashinfer_headers)
+target_compile_options(kv_decode_36layer_bench PRIVATE
+  $<$<COMPILE_LANGUAGE:CXX>:-Wall -Wextra>
+  $<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr -Xcompiler=-Wall,-Wextra>
+)
